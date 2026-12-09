@@ -2,7 +2,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
@@ -13,6 +15,7 @@
 #include "esp_partition.h"
 #include "esp_random.h"
 #include "esp_ghota.h"
+#include "esp_timer.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/sha256.h"
 #include "event_log.h"
@@ -41,10 +44,32 @@ ghota_client_handle_t* s_gh = nullptr;  // only touched by the one running worke
 enum class Result { UpToDate, Available, Installed, Busy, Failed };
 struct Job {
   bool install;
-  bool console;
+  bool console;  // heap-allocated by a caller that doesn't wait (console, HTTP): the worker frees it
   Result result = Result::Failed;
   std::string message;
 };
+
+// The last outcome, whoever asked (scheduler, console, HTTP), for GET /update.
+std::mutex s_last_mu;
+bool s_have_last = false;
+Result s_last_result = Result::Failed;
+std::string s_last_message;
+uint32_t s_last_ms = 0;
+constexpr uint32_t kHttpCooldownMs = 60 * 1000;
+uint32_t s_http_at = 0;
+bool s_http_used = false;
+
+const char* result_name(Result r) {
+  switch (r) {
+    case Result::UpToDate: return "up_to_date";
+    case Result::Available: return "available";
+    case Result::Installed: return "installed";
+    case Result::Busy: return "busy";
+    default: return "failed";
+  }
+}
+
+uint32_t now_ms32() { return uint32_t(esp_timer_get_time() / 1000); }
 
 bool is_dev_build() { return strstr(esp_app_get_description()->version, "-dev") != nullptr; }
 
@@ -155,7 +180,7 @@ void run(Job& job) {
   semver_t* latest = ghota_get_latest_version(s_gh);
   // shallow copies: free() only (semver_free would free strings the handle still owns)
   const bool newer = cur && latest && semver_gt(*latest, *cur) == 1;
-  const std::string have = cur ? version_str(*cur) : "?", want = latest ? version_str(*latest) : "?";
+  const std::string have = esp_app_get_description()->version, want = latest ? version_str(*latest) : "?";
   free(cur);
   free(latest);
   if (!newer) {
@@ -251,6 +276,13 @@ void worker(void* arg) {  // internal-RAM stack: esp_https_ota writes flash
   auto* job = static_cast<Job*>(arg);
   run(*job);
   ESP_LOGI(TAG, "%s", job->message.c_str());
+  {
+    std::lock_guard<std::mutex> l(s_last_mu);
+    s_have_last = true;
+    s_last_result = job->result;
+    s_last_message = job->message;
+    s_last_ms = now_ms32();
+  }
   if (job->console) {
     printf("UPDATE %s\n", job->message.c_str());
     fflush(stdout);
@@ -288,7 +320,135 @@ void scheduler(void*) {  // PSRAM stack: only waits and starts workers, no flash
            : kDailyMs + esp_random() % (3600 * 1000);  // a little spread between speakers
   }
 }
+esp_err_t send_json(httpd_req_t* req, cJSON* j, const char* status) {
+  char* txt = cJSON_PrintUnformatted(j);
+  cJSON_Delete(j);
+  if (!txt) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+  httpd_resp_set_status(req, status);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  esp_err_t e = httpd_resp_sendstr(req, txt);
+  cJSON_free(txt);
+  return e;
+}
+
+// True if the query string names `key`, with or without a value ("?status", "?status=1").
+// httpd_query_key_value finds only "key=value": a bare "?status" started an install (2026-12-09).
+bool query_has(httpd_req_t* req, const char* key) {
+  char q[64] = {0};
+  if (httpd_req_get_url_query_str(req, q, sizeof q) != ESP_OK) return false;
+  size_t n = strlen(key);
+  for (char* t = q; t && *t; t = strchr(t, '&') ? strchr(t, '&') + 1 : nullptr)
+    if (strncmp(t, key, n) == 0 && (t[n] == 0 || t[n] == '=' || t[n] == '&')) return true;
+  return false;
+}
+
+// Starts a check (and the install, unless check_only); nullptr = started, else why not.
+const char* try_start(bool check_only, uint32_t& retry_s) {
+  uint32_t now = now_ms32();
+  retry_s = 0;
+  if (s_running) return "running";
+  if (s_hooks.idle && !s_hooks.idle()) return "busy";  // playing, grouped, speaking or in setup
+  if (s_http_used && now - s_http_at < kHttpCooldownMs) {
+    retry_s = (kHttpCooldownMs - (now - s_http_at) + 999) / 1000;
+    return "cooldown";
+  }
+  auto* job = new Job{!check_only, true, Result::Failed, {}};
+  if (!start_worker(job)) {
+    delete job;
+    return "running";
+  }
+  s_http_used = true;
+  s_http_at = now;
+  ESP_LOGI(TAG, "update %s requested over HTTP", check_only ? "check" : "install");
+  return nullptr;
+}
+
+cJSON* status_json(bool tried, const char* reason, uint32_t retry_s) {
+  cJSON* j = cJSON_CreateObject();
+  if (tried) {
+    cJSON_AddBoolToObject(j, "started", reason == nullptr);
+    if (reason) cJSON_AddStringToObject(j, "reason", reason);
+    if (retry_s) cJSON_AddNumberToObject(j, "retry_in_s", retry_s);
+  }
+  cJSON_AddBoolToObject(j, "running", s_running.load());
+  cJSON_AddStringToObject(j, "current", esp_app_get_description()->version);
+  std::lock_guard<std::mutex> l(s_last_mu);
+  if (s_have_last) {
+    cJSON* last = cJSON_AddObjectToObject(j, "last");
+    cJSON_AddStringToObject(last, "result", result_name(s_last_result));
+    cJSON_AddStringToObject(last, "message", s_last_message.c_str());
+    cJSON_AddNumberToObject(last, "ago_s", (now_ms32() - s_last_ms) / 1000);
+  } else {
+    cJSON_AddNullToObject(j, "last");
+  }
+  return j;
+}
+
+// For someone who opens http://tonica-xxxxxx.local/update in a browser: plain words, follows the
+// check and the restart by polling /update?status.
+constexpr const char* kPageHead = R"(<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Tónica update</title>
+<style>body{font:1.1rem/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1.2rem;color:#222}
+h1{font-size:1.4rem}#d{color:#777;font-size:.85rem}</style>
+<h1>Tónica update</h1><p id="m">…</p><p id="v"></p><p id="d"></p><script>const first=)";
+constexpr const char* kPageTail = R"(;
+const $=(i)=>document.getElementById(i);let was=first.current,restarting=false;
+function show(s){$("v").textContent="Version "+s.current;$("d").textContent="";
+if(restarting&&s.current!==was){$("m").textContent="Tónica is updated.";return false}
+if(restarting){$("m").textContent="Tónica is restarting…";return true}
+if(s.running){$("m").textContent="Checking for updates. This can take a few minutes; keep this page open.";return true}
+if(s.reason==="busy"){$("m").textContent="Tónica can't update while it plays music. Pause the music, then reload this page.";return false}
+const l=s.last;if(!l){$("m").textContent="Checking for updates…";return true}
+$("d").textContent=l.message;
+if(l.result==="installed"){restarting=true;$("m").textContent="Update installed. Tónica is restarting…";return true}
+$("m").textContent=l.result==="up_to_date"?"Tónica is up to date.":l.result==="busy"?"Tónica was busy and didn't update. Pause the music, then reload this page.":l.result==="available"?"An update is available. Open this page without ?check to install it.":"Tónica couldn't update right now. Try again later.";
+return false}
+async function poll(){let again=true;try{const r=await fetch("/update?status",{headers:{Accept:"application/json"},cache:"no-store"});again=show(await r.json())}
+catch(e){if(restarting)$("m").textContent="Tónica is restarting…"}if(again)setTimeout(poll,2000)}
+if(show(first))setTimeout(poll,2000);
+</script></html>)";
+
+esp_err_t h_update_get(httpd_req_t* req) {
+  char acc[64] = {0};
+  bool status_only = query_has(req, "status"), check_only = query_has(req, "check");
+  bool json = httpd_req_get_hdr_value_str(req, "Accept", acc, sizeof acc) == ESP_OK && strstr(acc, "application/json") &&
+              !strstr(acc, "text/html");
+  uint32_t retry_s = 0;
+  const char* reason = status_only ? nullptr : try_start(check_only, retry_s);
+  cJSON* j = status_json(!status_only, reason, retry_s);
+  if (json) return send_json(req, j, status_only ? "200 OK" : reason ? "409 Conflict" : "202 Accepted");
+  char* txt = cJSON_PrintUnformatted(j);
+  cJSON_Delete(j);
+  if (!txt) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+  std::string page = kPageHead;
+  for (const char* p = txt; *p; p++) {  // no "</script>" can end the script early
+    if (p[0] == '<' && p[1] == '/') page += "<\\";
+    else page += *p;
+  }
+  cJSON_free(txt);
+  page += kPageTail;
+  httpd_resp_set_type(req, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, page.data(), page.size());
+}
+
+esp_err_t h_update_post(httpd_req_t* req) {
+  uint32_t retry_s = 0;
+  const char* reason = try_start(query_has(req, "check"), retry_s);
+  return send_json(req, status_json(true, reason, retry_s), reason ? "409 Conflict" : "202 Accepted");
+}
 }  // namespace
+
+void auto_update_register(httpd_handle_t srv) {
+  if (!srv) return;
+  httpd_uri_t u[] = {
+      {.uri = "/update", .method = HTTP_GET, .handler = h_update_get, .user_ctx = nullptr},
+      {.uri = "/update", .method = HTTP_POST, .handler = h_update_post, .user_ctx = nullptr},
+  };
+  for (auto& x : u)
+    if (httpd_register_uri_handler(srv, &x) != ESP_OK) ESP_LOGE(TAG, "could not register /update");
+}
 
 void auto_update_start(AutoUpdateHooks hooks) {
   s_hooks = std::move(hooks);

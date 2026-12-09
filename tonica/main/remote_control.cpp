@@ -231,7 +231,16 @@ static esp_err_t reply(httpd_req_t* req, const char* id, Res r, const char* reas
   return send_json(req, j, status);
 }
 
+static bool disabled(httpd_req_t* req) {
+  if (!s_h.enabled || s_h.enabled()) return false;
+  httpd_resp_set_status(req, "403 Forbidden");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_sendstr(req, "{\"result\":\"fail\",\"reason\":\"disabled\"}");
+  return true;
+}
+
 static esp_err_t h_cmd_post(httpd_req_t* req) {
+  if (disabled(req)) return ESP_OK;
   // JSON only: a cross-origin browser POST with this type needs a CORS preflight, which is never
   // granted, so a web page open on the LAN can't send gestures (a text/plain form post could).
   char ct[48] = {0};
@@ -321,6 +330,7 @@ static esp_err_t h_cmd_post(httpd_req_t* req) {
 }
 
 static esp_err_t h_cmd_get(httpd_req_t* req) {
+  if (disabled(req)) return ESP_OK;
   char q[64] = {0}, id[33] = {0};
   if (httpd_req_get_url_query_str(req, q, sizeof q) != ESP_OK || httpd_query_key_value(q, "id", id, sizeof id) != ESP_OK)
     return reply(req, "", Res::Fail, "bad_request", "400 Bad Request");
@@ -329,7 +339,7 @@ static esp_err_t h_cmd_get(httpd_req_t* req) {
   return reply(req, id, e.res, e.reason);
 }
 
-static esp_err_t h_state(httpd_req_t* req) { return send_json(req, state_json()); }
+static esp_err_t h_state(httpd_req_t* req) { return disabled(req) ? ESP_OK : send_json(req, state_json()); }
 
 void remote_control_start(httpd_handle_t srv, RemoteHooks hooks) {
   if (!srv || s_q) return;

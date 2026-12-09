@@ -54,12 +54,14 @@ tonica\build.ps1 flash COM5                   # first flash over USB
 ```
 
 On LAN the board serves `/status`, `/log` and `/events` (event history), plus `/ota` (token-protected).
+`secrets/` holds OAuth tokens, reusable credentials, the device id and the OTA token.
 
 ### Remote control API
 
 Other devices on the LAN (a Zigbee dial, a home-automation hub, a script) can send the button's
-short gestures and learn what happened, e.g. to show it on their own LEDs. Find the speaker by mDNS
-`_listenica._tcp` with TXT `role=tonica`. A follower in a Sinfónica group forwards to its leader.
+short gestures and learn what happened, e.g. to show it on their own LEDs. It is off until the owner ticks
+"Let other devices control Tónica" on the setup page (while off, `/remote/*` answers 403
+`{"reason":"disabled"}`). Find the speaker by mDNS `_listenica._tcp` with TXT `role=tonica`. A follower in a Sinfónica group forwards to its leader.
 There is no token: these are the gestures anyone at the speaker could make. The POST needs
 `Content-Type: application/json`, so a web page open on the LAN can't send them cross-origin.
 
@@ -81,7 +83,16 @@ this one was dropped). Use a new `id` per gesture and the same one for retries: 
 their result, so a retry never acts twice. `GET /remote/state` returns the `state` object alone:
 `ready`, `active`, `playing`, `volume` (0–100), `role` (`solo`/`leader`/`follower`), `track`,
 `artist`, `ver`.
-`secrets/` holds OAuth tokens, reusable credentials, the device id and the OTA token.
+
+### Update endpoint
+
+Opening `http://tonica-xxxxxx.local/update` in a browser (or `GET`/`POST /update`) checks GitHub for
+the latest official release and installs it if it is newer than the running firmware, also on
+development builds and with automatic updates turned off; the page follows the check and the restart.
+`?check` only checks; `?status` starts nothing. No token: the image must carry the release signature,
+so nothing but an official release can be installed. It runs only while the speaker is idle, at most
+once a minute. JSON clients (`Accept: application/json`, or any POST) get `202 {"started":true,…}` or
+`409` with `reason` `running`, `busy` or `cooldown`, plus `running`, `current` and the `last` result.
 
 ## Licences
 

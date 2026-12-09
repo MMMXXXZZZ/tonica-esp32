@@ -77,6 +77,7 @@ void settings_load(Settings& s) {
   geti("gmax", s.guest_max_min);
   geti("wdog", s.watchdog_min);
   geti("autoupd", s.auto_update);
+  geti("remote", s.remote);
   geti("rswin", s.resume_window_min);
   s.preset_uri = nvs_str(h, "puri");
   s.preset_mode = nvs_str(h, "pmode");
@@ -150,6 +151,7 @@ void settings_save_runtime(const Settings& s) {
   seti("gmax", s.guest_max_min);
   seti("wdog", s.watchdog_min);
   seti("autoupd", s.auto_update);
+  seti("remote", s.remote);
   seti("rswin", s.resume_window_min);
   sets("puri", s.preset_uri);
   sets("pmode", s.preset_mode);

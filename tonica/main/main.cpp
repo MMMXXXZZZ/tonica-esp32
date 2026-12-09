@@ -242,6 +242,7 @@ static std::string setup_state_json() {
   cJSON_AddNumberToObject(st, "watchdog_min", g_settings.eff_watchdog_min());
   cJSON_AddNumberToObject(st, "resume_window_min", g_settings.eff_resume_window_min());
   cJSON_AddNumberToObject(st, "auto_update", g_settings.eff_auto_update() ? 1 : 0);
+  cJSON_AddNumberToObject(st, "remote", g_settings.eff_remote() ? 1 : 0);
   std::string pu = g_settings.eff_preset_uri();
   cJSON_AddStringToObject(st, "preset_uri", pu.empty() ? "off" : pu.c_str());
   cJSON_AddStringToObject(st, "preset_mode", g_settings.eff_preset_mode().c_str());
@@ -418,6 +419,7 @@ static std::string setup_save(const std::string& body, bool& close, bool& reboot
   g_settings.watchdog_min = clampv(num("watchdog_min", g_settings.eff_watchdog_min()), 0, 1440);
   g_settings.resume_window_min = clampv(num("resume_window_min", g_settings.eff_resume_window_min()), 0, 10080);
   g_settings.auto_update = clampv(num("auto_update", g_settings.eff_auto_update() ? 1 : 0), 0, 1);
+  g_settings.remote = clampv(num("remote", g_settings.eff_remote() ? 1 : 0), 0, 1);
   std::string pu = str(j, "preset_uri"), pm = str(j, "preset_mode");
   bool uri_ok = pu == "off" || pu == "liked" || pu.rfind("spotify:playlist:", 0) == 0 ||
                 pu.rfind("spotify:album:", 0) == 0 || pu.rfind("spotify:artist:", 0) == 0;
@@ -683,6 +685,7 @@ static void start_button() {
   a.group_state = [] { return sinfonica_button_state(); };
   RemoteHooks rh;  // LAN remote controls (/remote/*) run the same gestures
   rh.actions = a;
+  rh.enabled = [] { return g_settings.eff_remote(); };
   rh.ready = [] { return g_connect && g_player && (sinfonica_following() || g_connect->dealer_connected()); };
   rh.notifications_on = [] { return notify_enabled(); };
   rh.state = remote_state;
@@ -1220,6 +1223,7 @@ extern "C" void app_main() {
              !sinfonica_following() && sinfonica_followers() == 0 && !wifi_setup_active();
     };
     auto_update_start(std::move(uh));
+    auto_update_register(net_services_server());
     console_set_update_handler(auto_update_console);
   }
 

@@ -26,6 +26,20 @@ struct AutoUpdateHooks {
 // Starts the scheduler: a first check some minutes after boot, then about once a day.
 void auto_update_start(AutoUpdateHooks hooks);
 
+// LAN endpoint, no token (the image must still carry the release signature, so only an official
+// release newer than the running one can be installed). Works on -dev builds and with automatic
+// updates turned off; installs only while idle, like the scheduler.
+//   GET|POST /update      check GitHub and install a newer release; ?check = check only. A browser
+//                         gets a page that follows the check and the restart; JSON clients
+//                         (Accept: application/json, or any POST) get 202 {"started":true,...} or
+//                         409 {"started":false,"reason":"running|busy|cooldown","retry_in_s",...}
+//   GET  /update?status   the state only, starts nothing:
+//                         {"running","current","last":{"result","message","ago_s"} | null}
+// One check per minute at most: GitHub allows 60 unauthenticated API requests per hour per IP,
+// shared by every device behind the router.
+#include "esp_http_server.h"
+void auto_update_register(httpd_handle_t srv);
+
 // Console 'update [install]': runs one check (and the install, if asked) on a task of its own;
 // the result is printed as "UPDATE <message>".
 void auto_update_console(const char* arg);
