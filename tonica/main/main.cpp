@@ -42,6 +42,7 @@
 #include "listenica/player.h"
 #include "listenica/spclient.h"
 #include "listenica/version.h"
+#include "remote_control.h"
 
 using namespace listenica;
 static const char* TAG = "main";
@@ -640,6 +641,24 @@ static void run_group_control(const std::string& from, const std::string& c) {
 
 static bool fwd(const char* c) { return sinfonica_following() && sinfonica_control(c); }
 
+static RemoteState remote_state() {
+  RemoteState st;
+  if (!g_connect || !g_player) return st;
+  bool following = sinfonica_following();
+  st.ready = following || g_connect->dealer_connected();
+  st.role = following ? "follower" : sinfonica_followers() > 0 ? "leader" : "solo";
+  st.active = following || g_connect->active();
+  st.playing = following ? sinfonica_leader_playing() : s_local_btn.is_playing();
+  int v = following ? sinfonica_leader_volume() : int(g_connect->volume());
+  st.volume = v < 0 ? -1 : (v * 100 + 32767) / 65535;
+  if (st.active && !following) {
+    auto m = g_player->current_meta();
+    st.track = m.name;
+    st.artist = m.artist;
+  }
+  return st;
+}
+
 static void start_button() {
   s_local_btn = local_button_actions();
   ButtonActions a = s_local_btn;
@@ -662,7 +681,13 @@ static void start_button() {
   a.whats_playing = [] { return sinfonica_following() ? fwd("whats") : s_local_btn.whats_playing(); };
   a.group = [] { return sinfonica_button(); };
   a.group_state = [] { return sinfonica_button_state(); };
+  RemoteHooks rh;  // LAN remote controls (/remote/*) run the same gestures
+  rh.actions = a;
+  rh.ready = [] { return g_connect && g_player && (sinfonica_following() || g_connect->dealer_connected()); };
+  rh.notifications_on = [] { return notify_enabled(); };
+  rh.state = remote_state;
   button_start(std::move(a));
+  remote_control_start(net_services_server(), std::move(rh));
 }
 
 static std::string status_string() {

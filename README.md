@@ -54,6 +54,33 @@ tonica\build.ps1 flash COM5                   # first flash over USB
 ```
 
 On LAN the board serves `/status`, `/log` and `/events` (event history), plus `/ota` (token-protected).
+
+### Remote control API
+
+Other devices on the LAN (a Zigbee dial, a home-automation hub, a script) can send the button's
+short gestures and learn what happened, e.g. to show it on their own LEDs. Find the speaker by mDNS
+`_listenica._tcp` with TXT `role=tonica`. A follower in a Sinfónica group forwards to its leader.
+There is no token: these are the gestures anyone at the speaker could make. The POST needs
+`Content-Type: application/json`, so a web page open on the LAN can't send them cross-origin.
+
+`POST /remote/cmd` `{"id":"<client id, ≤ 32 chars>","gesture":"toggle"}` replies at once:
+`{"id":…,"result":…,"reason":…,"state":{…}}`.
+
+| gesture | action | extra field |
+| --- | --- | --- |
+| `toggle` | pause/resume; idle: take over a playing device, resume, or play the preset | |
+| `next` / `prev` | skip | `first_press_ago_ms` (`prev` within 3 s goes back a song) |
+| `whats` | speak the current track (notifications on) | |
+| `like` | Like the current track | |
+| `vol` | volume step | `delta`: -10..10 percent points |
+
+`result`: `done`, `pending` (poll `GET /remote/cmd?id=<id>` until it changes), `ok` (a pending
+action succeeded), `fail` with `reason` (`no_session`, `nothing_to_play`, `no_audio`, `like_failed`,
+`notifications_off`, `not_ready`, `bad_request`), or `busy` (an earlier gesture is still running;
+this one was dropped). Use a new `id` per gesture and the same one for retries: the last 8 ids keep
+their result, so a retry never acts twice. `GET /remote/state` returns the `state` object alone:
+`ready`, `active`, `playing`, `volume` (0–100), `role` (`solo`/`leader`/`follower`), `track`,
+`artist`, `ver`.
 `secrets/` holds OAuth tokens, reusable credentials, the device id and the OTA token.
 
 ## Licences
