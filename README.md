@@ -30,14 +30,19 @@ speaker, logs in with your own Premium account and plays through a USB-C audio a
 
 - Gapless, queues, autoplay, Jams, "Like" song.
 - Decoding 'Very High' 320 kbps on ESP32-S3 at ~6.3x.
-- Web install, Wi-Fi and settings setup at [tonica.m44.cl](https://tonica.m44.cl) via USB.
+- Install via [browser](https://tonica.m44.cl) on USB, configure via LAN address (tonica-xxxxxx.local).
+- *NEW:* Install plugins via the built-in system.
+  - Spoken Notifications ("What's Playing?") with Gemini, ElevenLabs, OpenAI, and compatible providers.
 - Attached to your Spotify Premium account. Share the speaker or restrict it to deny guests.
 - BOOT button on the ESP-32 board acts as main control (playback, "what's playing", volume, hotspot setup, Sinfónica multiroom).
-- Spoken notifications ("what's playing", guests, Wi-Fi) with the Spoken Notifications plugin: Gemini,
-  OpenAI-compatible services (OpenRouter, Eden AI, self-hosted), ElevenLabs, or your own request.
-- Auto-updates, LED status codes, fast-boot, automatic recovery and update rollback on failure.
-- Plugins: optional extras installed from the setup page's marketplace (JVC Compu Link, Spoken
-  Notifications), see below.
+- Automatic updates, LED status, auto-recovery and rollback on update errors.
+
+## Plugins
+
+| Plugin | What it does |
+|---|---|
+| Spoken Notifications | Reads notifications aloud using TTS providers |
+| JVC Compu Link | Control your JVC amp via CompuLink |
 
 ## Hardware
 
