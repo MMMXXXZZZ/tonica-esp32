@@ -7,6 +7,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "status_led.h"
+#include "plugin_store.h"
+#include "wifi_setup.h"
 
 static const char* TAG = "button";
 static constexpr gpio_num_t kPin = GPIO_NUM_0;  // BOOT
@@ -118,6 +120,25 @@ static void group_hold(uint32_t pressed_at) {
   status_led_fx(LedFx::None);  // the role colour takes over
 }
 
+// While the setup page on the home network waits for the button, a plain hold only unlocks it:
+// the blue light fades out over 3 s and the unlock happens when it's off. Letting go earlier does
+// nothing (the window stays open); the other holds are off meanwhile.
+static constexpr uint32_t kHoldUnlock = 3000;
+static void unlock_hold(uint32_t pressed_at) {
+  status_led_fx(LedFx::UnlockHold);
+  while (down()) {
+    if (ms() - pressed_at >= kHoldUnlock) {
+      bool ok = setup_unlock_confirm() || plugin_store_confirm();  // unlock a browser, or allow a third-party plugin
+      ESP_LOGI(TAG, "hold: %s", ok ? "confirmed" : "nothing waited for it any more");
+      status_led_fx(ok ? LedFx::GreenFlash : LedFx::Fail);
+      while (down()) vTaskDelay(pdMS_TO_TICKS(kPollMs));  // nothing more on release
+      return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(kPollMs));
+  }
+  status_led_fx(setup_unlock_waiting() || plugin_store_confirm_waiting() ? LedFx::UnlockWait : LedFx::None);  // let go early: still waiting
+}
+
 // Plain hold: preview the action by LED, fire on release.
 static void hold_ladder(uint32_t pressed_at) {
   LedFx shown = LedFx::None;
@@ -184,6 +205,7 @@ static void button_task(void*) {
       if (count == 1) ramp(-1);       // press + hold: volume down
       else if (count == 2) ramp(+1);  // double-press + hold: volume up
       else if (count == 3) group_hold(pressed_at);  // 3 presses + hold: Sinfonica
+      else if (setup_unlock_waiting() || plugin_store_confirm_waiting()) unlock_hold(pressed_at);  // the page asked for the button
       else hold_ladder(pressed_at);
       count = 0;
       was_down = false;

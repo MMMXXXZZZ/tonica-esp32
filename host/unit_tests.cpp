@@ -7,6 +7,12 @@
 #include <vector>
 #include "listenica/ap_session.h"
 #include "listenica/crypto.h"
+#include "listenica/output_hold.h"
+#include "cl_decode.h"
+#include "cl_logic.h"
+#include "plugin_events.h"
+#include "setup_auth.h"
+#include "plugin_settings.h"
 #include "listenica/pb.h"
 #include "listenica/ring.h"
 #include "listenica/shannon.h"
@@ -263,6 +269,519 @@ int main() {
       uint64_t t = now_ms();
       CHECK(p.request(false, [&] { return s.ask(); }, [] { return false; }) == KeyPacer::Failed);
       CHECK(now_ms() - t < 30);
+    }
+  }
+  // OutputHold: the start gate plugins use while an amplifier warms up
+  {
+    {  // hold_basic
+      OutputHold h;
+      h.set_enabled(true);
+      uint32_t g = h.arm(0);
+      h.add_holder(g);
+      CHECK(h.held(100));
+      h.release(g);
+      CHECK(!h.held(100));
+    }
+    {  // hold_cap: a holder that never releases can't stall playback past 6 s
+      OutputHold h;
+      h.set_enabled(true);
+      h.add_holder(h.arm(0));
+      CHECK(h.held(5999));
+      CHECK(!h.held(6000));
+    }
+    {  // hold_rearm_replaces: a new start makes the old one's token stale
+      OutputHold h;
+      h.set_enabled(true);
+      uint32_t g1 = h.arm(0);
+      h.add_holder(g1);
+      uint32_t g2 = h.arm(500);
+      h.add_holder(g2);
+      h.release(g1);
+      CHECK(h.held(600));
+      h.release(g2);
+      CHECK(!h.held(600));
+    }
+    {  // hold_disabled: no plugin wants a hold, so a start never holds
+      OutputHold h;
+      h.set_enabled(false);
+      h.add_holder(h.arm(0));
+      CHECK(!h.held(10));
+    }
+    {  // hold_clear
+      OutputHold h;
+      h.set_enabled(true);
+      h.add_holder(h.arm(0));
+      h.clear();
+      CHECK(!h.held(10));
+    }
+    {  // armed but nobody holds: output flows
+      OutputHold h;
+      h.set_enabled(true);
+      h.arm(0);
+      CHECK(!h.held(10));
+    }
+  }
+  // Plugin settings: descriptors -> validation, JSON for the setup page, NVS keys
+  {
+    static const char* const kIn[] = {"Zero", "One", "Two", "Three"};
+    static const tp_field kF[] = {
+        {"a", "A", TP_BOOL, 1, 0, 1},
+        {"n", "N", TP_INT, 3, 0, 6},
+        {"in", "In", TP_ENUM, 1, 0, 3, kIn},
+        {"t", "T", TP_INT, 2, 0, 5, nullptr, nullptr, nullptr, TP_STYLE_DEFAULT, false, nullptr, nullptr, "in=3",
+         "Not with Three"},
+    };
+    tp_plugin p = {};
+    p.id = "test";
+    p.name = "Test";
+    p.fields = kF;
+    p.n_fields = 4;
+    std::map<std::string, int> v = tp_defaults(p);
+    {  // settings_defaults
+      CHECK(v.size() == 4 && v["a"] == 1 && v["n"] == 3 && v["in"] == 1 && v["t"] == 2);
+      cJSON* d = tp_describe(p, false, v);
+      cJSON* fs = cJSON_GetObjectItem(d, "fields");
+      CHECK(cJSON_GetArraySize(fs) == 4);
+      CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(d, "values"), "n")->valueint == 3);
+      CHECK(cJSON_IsFalse(cJSON_GetObjectItem(d, "on")));
+      CHECK(std::string(cJSON_GetObjectItem(cJSON_GetArrayItem(fs, 3), "disable_if")->valuestring) == "in=3");
+      cJSON_Delete(d);
+    }
+    {  // settings_rejects_range / enum
+      auto w = v;
+      w["n"] = 7;
+      CHECK(!tp_validate(p, w).empty());
+      w = v;
+      w["in"] = 4;
+      CHECK(!tp_validate(p, w).empty());
+      CHECK(tp_validate(p, v).empty());
+    }
+    {  // settings_disabled_kept: a greyed-out field is not validated, its value is kept
+      auto w = v;
+      w["in"] = 3;
+      w["t"] = 99;
+      CHECK(tp_validate(p, w).empty());
+      CHECK(tp_cond("in=3", w) && !tp_cond("in=2", w));
+    }
+    {  // settings_parse_save
+      cJSON* in = cJSON_Parse("{\"on\":true,\"values\":{\"n\":5,\"in\":2,\"zz\":1}}");
+      bool on = false;
+      auto w = v;
+      CHECK(tp_parse_save(p, in, on, w));
+      CHECK(on && w["n"] == 5 && w["in"] == 2 && w.count("zz") == 0 && w["a"] == 1);
+      cJSON_Delete(in);
+    }
+    {  // settings_nvs_key: id (<= 9) + "." + key (<= 4) fits NVS's 15 characters; no existing key has a dot
+      CHECK(tp_nvs_key("compulink", "warm") == "compulink.warm");
+      CHECK(tp_nvs_key("compulink", "on") == "compulink.on");
+    }
+  }
+  // Plugin settings 1.1: string and secret fields, "any of" conditions
+  {
+    static const char* const kProv[] = {"A", "B", "C"};
+    static const char* const kUrlDef[] = {"https://x.example/v1"};
+    static const tp_field kF[] = {
+        {"prov", "Provider", TP_ENUM, 0, 0, 2, kProv},
+        {"key", "Key", TP_SECRET, 0, 0, 200},
+        {"url", "Address", TP_STRING, 0, 0, 100, kUrlDef, nullptr, nullptr, TP_STYLE_DEFAULT, false, nullptr, "prov=1|2"},
+    };
+    tp_plugin p = {};
+    p.id = "spk";
+    p.name = "Spk";
+    p.fields = kF;
+    p.n_fields = 3;
+    TpValues v = tp_defaults(p);
+    TpStrings s = tp_default_strings(p);
+    CHECK(s.size() == 2 && s["key"].empty() && s["url"] == "https://x.example/v1");  // string_defaults
+    CHECK(!tp_cond("prov=1|2", v));  // cond_any_of
+    v["prov"] = 2;
+    CHECK(tp_cond("prov=1|2", v) && !tp_cond("prov=0|1", v));
+    s["key"] = "sk-secret";
+    cJSON* d = tp_describe(p, true, v, s);
+    cJSON* vals = cJSON_GetObjectItem(d, "values");
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(vals, "key")));  // secret_never_echoed: only "set"
+    char* txt = cJSON_PrintUnformatted(d);
+    CHECK(std::string(txt).find("sk-secret") == std::string::npos);
+    cJSON_free(txt);
+    CHECK(std::string(cJSON_GetObjectItem(vals, "url")->valuestring) == "https://x.example/v1");
+    cJSON_Delete(d);
+    {  // secret_kept_when_empty, cleared with null, string too long rejected
+      cJSON* in = cJSON_Parse("{\"values\":{\"key\":\"\",\"url\":\"https://y.example\"}}");
+      bool on = true;
+      CHECK(tp_parse_save(p, in, on, v, s) && s["key"] == "sk-secret" && s["url"] == "https://y.example");
+      cJSON_Delete(in);
+      in = cJSON_Parse("{\"values\":{\"key\":null}}");
+      CHECK(tp_parse_save(p, in, on, v, s) && s["key"].empty());
+      cJSON_Delete(in);
+      s["url"] = std::string(101, 'x');
+      CHECK(!tp_validate(p, v, s).empty());
+      s["url"] = "ok";
+      CHECK(tp_validate(p, v, s).empty());
+    }
+  }
+  // Plugin descriptors are checked before anything uses them (a bad one is refused, never a crash)
+  {
+    static const char* const kTwo[] = {"A", "B"};
+    static const char* const kHole[] = {"A", nullptr};
+    auto plug = [](const char* id, const tp_field* f, int n) {
+      tp_plugin p = {};
+      p.api = TP_API;
+      p.id = id;
+      p.name = "N";
+      p.fields = f;
+      p.n_fields = n;
+      return p;
+    };
+    static const tp_field kOk[] = {{"on2", "x", TP_BOOL, 0, 0, 1}, {"pick", "y", TP_ENUM, 0, 0, 1, kTwo},
+                                   {"key", "k", TP_SECRET, 0, 0, 100}};
+    CHECK(tp_check_descriptor(plug("good_1", kOk, 3)).empty());
+    CHECK(!tp_check_descriptor(plug("", kOk, 3)).empty());              // descriptor_bad_id
+    CHECK(!tp_check_descriptor(plug("toolongid1", kOk, 3)).empty());
+    CHECK(!tp_check_descriptor(plug("Bad Id", kOk, 3)).empty());
+    static const tp_field kLongKey[] = {{"toolong", "x", TP_BOOL, 0, 0, 1}};
+    CHECK(!tp_check_descriptor(plug("p", kLongKey, 1)).empty());        // descriptor_key_length
+    static const tp_field kDup[] = {{"a", "x", TP_BOOL, 0, 0, 1}, {"a", "y", TP_BOOL, 0, 0, 1}};
+    CHECK(!tp_check_descriptor(plug("p", kDup, 2)).empty());            // descriptor_duplicate_key
+    static const tp_field kType[] = {{"a", "x", 9, 0, 0, 1}};
+    CHECK(!tp_check_descriptor(plug("p", kType, 1)).empty());           // descriptor_type
+    static const tp_field kNoOpts[] = {{"a", "x", TP_ENUM, 0, 0, 1}};
+    CHECK(!tp_check_descriptor(plug("p", kNoOpts, 1)).empty());         // descriptor_enum_options
+    static const tp_field kHoleOpts[] = {{"a", "x", TP_ENUM, 0, 0, 1, kHole}};
+    CHECK(!tp_check_descriptor(plug("p", kHoleOpts, 1)).empty());
+    static const tp_field kNoLabel[] = {{"a", nullptr, TP_BOOL, 0, 0, 1}};
+    CHECK(!tp_check_descriptor(plug("p", kNoLabel, 1)).empty());
+    CHECK(!tp_check_descriptor(plug("p", nullptr, 2)).empty());          // fields missing
+    CHECK(tp_nvs_key("compulink", "toolong").empty());                    // too long: no key, no abort
+  }
+  // Plugin events: Connect snapshots -> playback events
+  {
+    TpSnap idle{}, playing{true, true, false, false, false}, paused{true, true, true, false, false};
+    TpSnap following{false, false, false, true, true};
+    auto has = [](const std::vector<int>& e, int x) { return std::find(e.begin(), e.end(), x) != e.end(); };
+    CHECK(has(tp_classify(playing, paused), TP_PAUSED));
+    CHECK(has(tp_classify(paused, playing), TP_PLAYING));
+    CHECK(has(tp_classify(playing, idle), TP_STOPPED));
+    CHECK(has(tp_classify(idle, following), TP_FOLLOW_STARTED));
+    CHECK(has(tp_classify(following, idle), TP_FOLLOW_STOPPED));
+    CHECK(tp_classify(playing, playing).empty());
+    CHECK(!has(tp_classify(paused, idle), TP_PAUSED));  // paused -> inactive is a stop, not another pause
+    CHECK(has(tp_classify(paused, idle), TP_STOPPED));
+  }
+  // Compu Link decoder: gap lists logged on the RX-777V (ms between rising edges), 2026-12-14
+  {
+    auto feed = [](const std::vector<double>& gaps_ms) {
+      ClDecoder d;
+      int64_t t = 1000000;
+      d.rise(t);
+      for (double g : gaps_ms) d.rise(t += int64_t(g * 1000));
+      CHECK(d.poll(t + 39000).empty());  // still inside the word's quiet time
+      return d.poll(t + 40000);
+    };
+    using W = std::vector<uint8_t>;
+    CHECK(feed({10, 10, 19.9, 10, 10, 10, 10, 19.9}) == W{0x21});                                       // cl_clean
+    CHECK(feed({19.9, 10, 19.9, 10, 10, 10, 19.8, 9.8, 35.2, 19.9, 19.9, 10, 10, 10, 10, 19.8, 19.7}) ==
+          (W{0xA2, 0xC3}));                                                                              // cl_back_to_back
+    CHECK(feed({19.9, 19.9, 5.0, 5.0, 19.9, 5.0, 5.0, 10, 10, 9.8}) == W{0xD0});                         // cl_stray_mid
+    CHECK(feed({19.9, 19.9, 10, 10, 10, 10, 19.8, 9.8, 5}) == W{0xC2});                                   // cl_stray_tail
+    CHECK(feed({12, 3}).empty());                                                                         // cl_garbage
+    {  // cl_word_time: each word carries the time of its end pulse, not of the (possibly late) poll
+      ClDecoder d;
+      int64_t t = 5000000;
+      std::vector<double> g = {19.9, 10, 19.9, 10, 10, 10, 19.8, 9.8, 35.2, 19.9, 19.9, 10, 10, 10, 10, 19.8, 19.7};
+      std::vector<int64_t> rises = {t};
+      for (double x : g) rises.push_back(rises.back() + int64_t(x * 1000));
+      for (int64_t r : rises) d.rise(r);
+      std::vector<ClWord> w = d.poll_timed(rises.back() + 1500000);  // polled 1.5 s late
+      CHECK(w.size() == 2 && w[0].w == 0xA2 && w[1].w == 0xC3);
+      CHECK(w.size() == 2 && w[0].at_us == rises[8] && w[1].at_us == rises.back());
+    }
+    for (int w = 0; w < 256; w++) {  // cl_encode_roundtrip
+      std::vector<uint32_t> d = cl_encode(uint8_t(w));
+      CHECK(d.size() == 17 && d.front() == 5000 && d.back() == 5000);
+      ClDecoder dec;
+      int64_t t = 0;
+      for (size_t i = 0; i < d.size(); i += 2) {
+        dec.rise(t);
+        t += d[i] + (i + 1 < d.size() ? d[i + 1] : 0);
+      }
+      W got = dec.poll(t + 40000);
+      CHECK(got.size() == 1 && got[0] == w);
+    }
+  }
+  // Compu Link amp logic (spec 6.4-6.5): CD unless stated, warm-up 3 s, idle 15 min
+  {
+    using W = std::vector<uint8_t>;
+    const int64_t kIdle = 15 * 60000;
+    ClConfig cd;  // defaults: CD, pwr, sel, pause on
+    auto mk = [&](ClConfig c = ClConfig()) { return ClLogic(c); };
+    auto was_off = [&](ClLogic& l) {  // start at 0, amp answers the probe at 760 ms
+      ClActions a = l.on_start(0, 1);
+      CHECK(a.send == W{0xB0} && a.release_at < 0);  // cl_start_sends_probe
+      a = l.on_word(760, 0xC3, true);
+      CHECK(l.ours() && l.amp() == ClLogic::kOn);
+      CHECK(a.release_gen == 1 && a.release_at == 3000);
+      a = l.tick(1200);
+      CHECK(a.send == W{0xA3});  // the input once the probe window ends
+    };
+    {  // cl_was_off
+      ClLogic l = mk();
+      was_off(l);
+    }
+    {  // cl_was_on
+      ClLogic l = mk();
+      l.on_start(0, 1);
+      CHECK(l.tick(1199).send.empty());
+      ClActions a = l.tick(1200);
+      CHECK(a.release_gen == 1 && a.release_at == 1200 && a.send == W{0xA3});
+      CHECK(!l.ours() && l.amp() == ClLogic::kOn);
+    }
+    {  // cl_no_answer_plays_and_never_owns
+      ClLogic l = mk();
+      l.on_start(0, 1);
+      l.tick(1200);
+      l.on_idle(2000);
+      CHECK(l.tick(2000 + kIdle).send.empty());
+    }
+    {  // cl_idle_off
+      ClLogic l = mk();
+      was_off(l);
+      l.on_idle(10000);
+      CHECK(l.tick(10000 + kIdle - 1).send.empty());
+      CHECK(l.tick(10000 + kIdle).send == W{0xB1});
+      CHECK(!l.ours() && l.amp() == ClLogic::kOff);
+    }
+    {  // cl_play_cancels_idle
+      ClLogic l = mk();
+      was_off(l);
+      l.on_idle(10000);
+      l.on_play(20000);
+      CHECK(l.tick(10000 + kIdle).send.empty());
+    }
+    {  // cl_switch_away_play_word (front panel: PLAY of the new source at once)
+      ClLogic l = mk();
+      was_off(l);
+      ClActions a = l.on_word(9000, 0x21, true);
+      CHECK(a.pause_spotify && !l.ours());
+      l.on_idle(9500);
+      CHECK(l.tick(9500 + kIdle).send.empty());
+    }
+    {  // cl_switch_away_stop_word (STOP of Tónica's input, ~5 s later)
+      ClLogic l = mk();
+      was_off(l);
+      CHECK(l.on_word(9000, 0x42, true).pause_spotify && !l.ours());
+    }
+    {  // cl_switch_away_not_playing: nothing to pause, but no longer ours
+      ClLogic l = mk();
+      was_off(l);
+      CHECK(!l.on_word(9000, 0x87, false).pause_spotify && !l.ours());
+    }
+    {  // cl_own_select_ignored: STOPs caused by Tónica's own A3 (ignore window 7 s from the send)
+      ClLogic l = mk();
+      was_off(l);  // A3 sent at 1200
+      CHECK(!l.on_word(6600, 0x86, true).pause_spotify && !l.on_word(6900, 0x2E, true).pause_spotify);
+      CHECK(!l.on_word(7000, 0x42, true).pause_spotify);  // even CD STOP inside the window
+      CHECK(l.ours());
+      CHECK(l.on_word(8300, 0x42, true).pause_spotify);  // after the window it counts
+    }
+    {  // the other sources' STOPs never mean "switched away from CD"
+      ClLogic l = mk();
+      was_off(l);
+      CHECK(!l.on_word(20000, 0x86, true).pause_spotify && !l.on_word(20000, 0x2E, true).pause_spotify && l.ours());
+    }
+    {  // cl_hand_power_on: band word with no recent B0 from Tónica
+      ClLogic l = mk();
+      l.on_word(50000, 0xC2, false);
+      CHECK(l.amp() == ClLogic::kOn && !l.ours());
+    }
+    {  // cl_tape2: no select word, no switch-away pause
+      ClConfig c;
+      c.input = 3;
+      ClLogic l = mk(c);
+      l.on_start(0, 1);
+      l.on_word(760, 0xC3, true);
+      CHECK(l.tick(1200).send.empty());
+      CHECK(!l.on_word(9000, 0x21, true).pause_spotify);
+    }
+    {  // cl_pwr_off_setting: no probe, no hold, just the input
+      ClConfig c;
+      c.pwr = false;
+      ClLogic l = mk(c);
+      ClActions a = l.on_start(0, 1);
+      CHECK(a.send == W{0xA3} && a.release_gen == 1 && a.release_at == 0);
+    }
+    {  // cl_sel_off_setting
+      ClConfig c;
+      c.sel = false;
+      ClLogic l = mk(c);
+      l.on_start(0, 1);
+      CHECK(l.tick(1200).send.empty());
+    }
+    {  // cl_rapid_restart: play, pause, play inside the probe window
+      ClLogic l = mk();
+      CHECK(l.on_start(0, 1).send == W{0xB0});
+      ClActions a = l.on_idle(300);
+      CHECK(a.release_gen == 1 && a.release_at == 300);  // the paused start lets go of its hold
+      a = l.on_start(500, 2);
+      CHECK(a.send == W{0xB0});
+      a = l.tick(1700);
+      CHECK(a.release_gen == 2 && a.send == W{0xA3});
+      l.on_idle(2000);
+      CHECK(l.tick(2000 + kIdle).send.empty());  // never answered: not ours, no B1
+    }
+    {  // cl_external_power_off (/remote/compulink)
+      ClLogic l = mk();
+      was_off(l);
+      l.on_external(9000, 0xB1);
+      CHECK(!l.ours() && l.amp() == ClLogic::kOff);
+      l.on_idle(9500);
+      CHECK(l.tick(9500 + kIdle).send.empty());
+    }
+    {  // cl_external_select_no_pause: and another input chosen from outside means the amp isn't ours any more
+      ClLogic l = mk();
+      was_off(l);
+      l.on_external(20000, 0xA4);
+      CHECK(!l.on_word(25400, 0x42, true).pause_spotify);
+      CHECK(!l.ours());
+      l.on_idle(30000);
+      CHECK(l.tick(30000 + kIdle).send.empty());  // nobody switches off the amp someone uses
+    }
+    {  // external select of Tónica's own input keeps ownership
+      ClLogic l = mk();
+      was_off(l);
+      l.on_external(20000, 0xA3);
+      CHECK(l.ours());
+    }
+    {  // cl_voice_wakes_then_idles: a notification wakes an off amp; it goes off after the idle time
+      ClLogic l = mk();
+      ClActions a = l.on_voice(0, 7);
+      CHECK(a.send == W{0xB0});
+      a = l.on_word(760, 0xC3, false);
+      CHECK(l.ours() && a.release_gen == 7 && a.release_at == 3000);
+      CHECK(l.tick(1200).send.empty());  // a voice doesn't select the input
+      CHECK(l.tick(760 + kIdle).send == W{0xB1});
+    }
+    {  // cl_voice_keeps_idle_timer: a notification while paused doesn't cancel a running idle timer
+      ClLogic l = mk();
+      was_off(l);
+      l.on_idle(10000);
+      l.on_voice(20000, 8);
+      l.tick(21200);
+      CHECK(l.tick(10000 + kIdle).send == W{0xB1});
+    }
+    {  // cl_voice_while_playing: music already flows, nothing to probe
+      ClLogic l = mk();
+      was_off(l);
+      ClActions a = l.on_voice(5000, 9);
+      CHECK(a.send.empty() && a.release_gen == 9 && a.release_at == 5000);
+    }
+    {  // warm-up shorter than the answer: release when the answer comes
+      ClConfig c;
+      c.warm_s = 0;
+      ClLogic l = mk(c);
+      l.on_start(0, 1);
+      ClActions a = l.on_word(760, 0xC3, true);
+      CHECK(a.release_gen == 1 && a.release_at == 760);
+    }
+  }
+  // LAN setup page: button-hold unlock window, sessions, cookie parsing
+  {
+    uint8_t rnd[16];
+    for (int i = 0; i < 16; i++) rnd[i] = uint8_t(i * 7 + 1);
+    const int64_t day = 86400;
+    const int64_t T = 1767225600;  // 2026-01-01: a clock SNTP has set
+    {  // sessions: issue, check, expiry, at most 4 kept (oldest dropped), clear, persist
+      SetupSessions s;
+      std::string a = s.issue(T + 1000, rnd);
+      CHECK(a.size() == 32 && s.valid(a, T + 1000) && s.valid(a, T + 1000 + 30 * day - 1));
+      CHECK(!s.valid(a, T + 1000 + 30 * day));
+      CHECK(!s.valid("", T + 1000) && !s.valid("nope", T + 1000));
+      std::vector<std::string> t;
+      for (int k = 0; k < 4; k++) {
+        rnd[0] = uint8_t(100 + k);
+        t.push_back(s.issue(T + 2000 + k, rnd));
+      }
+      CHECK(!s.valid(a, T + 3000));  // fifth issued: the oldest went
+      CHECK(s.valid(t[0], T + 3000) && s.valid(t[3], T + 3000));
+      SetupSessions r;
+      CHECK(r.load(s.save()) && r.valid(t[2], T + 3000) && !r.valid(a, T + 3000));
+      CHECK(!r.load("garbage;") || !r.valid(t[2], T + 3000));
+      s.clear();
+      CHECK(!s.valid(t[3], T + 3000));
+    }
+    {  // "lock now": a browser drops its own session; the others stay
+      SetupSessions s;
+      rnd[0] = 1;
+      std::string a = s.issue(T, rnd);
+      rnd[0] = 2;
+      std::string b = s.issue(T, rnd);
+      CHECK(s.revoke(a) && !s.valid(a, T + 1) && s.valid(b, T + 1));
+      CHECK(!s.revoke(a) && !s.revoke("") && !s.revoke("nope"));
+    }
+    {  // issued before SNTP set the clock: valid now, and its 30 days start once the clock is real
+      SetupSessions s;
+      rnd[0] = 3;
+      std::string a = s.issue(5000, rnd);  // a 1970 clock
+      CHECK(s.valid(a, 5000) && s.valid(a, T));  // not expired by the clock jumping to 2026
+      CHECK(!s.settle(6000));                    // still no real clock: nothing to do
+      CHECK(s.settle(T) && !s.settle(T + 5));    // the clock arrived: settled once
+      CHECK(s.valid(a, T + 30 * day - 1) && !s.valid(a, T + 30 * day));
+      SetupSessions r;
+      rnd[0] = 4;
+      std::string b = r.issue(5000, rnd);
+      SetupSessions q;
+      CHECK(q.load(r.save()) && q.valid(b, T));  // the waiting state survives a restart
+    }
+    // unlock windows are addressed by a random 128-bit token known only to the browser that asked
+    uint8_t ra[16], rb[16], rc[16];
+    for (int i = 0; i < 16; i++) ra[i] = uint8_t(i + 1), rb[i] = uint8_t(i + 50), rc[i] = uint8_t(i + 100);
+    {  // unlock: one window, confirmed by the button, claimed once with its token
+      UnlockWindow w;
+      std::string t = w.request(0, ra);
+      CHECK(t.size() == 32 && w.open(10) && w.status(t, 10) == UnlockWindow::kPending);
+      CHECK(w.confirm(3500));
+      CHECK(w.status(t, 3600) == UnlockWindow::kConfirmed && !w.open(3600));
+      CHECK(w.claim(t, 3600));
+      CHECK(!w.claim(t, 3700));  // only once
+    }
+    {  // unlock_token_required: another token (a guessed one) can't see or claim the window
+      UnlockWindow w;
+      std::string t = w.request(0, ra);
+      w.confirm(3500);
+      std::string other(32, '0');
+      CHECK(w.status(other, 3600) == UnlockWindow::kUnknown && !w.claim(other, 3600) && !w.claim("", 3600));
+      CHECK(w.claim(t, 3600));
+    }
+    {  // unlock: expires after 60 s
+      UnlockWindow w;
+      std::string t = w.request(0, ra);
+      CHECK(w.open(59999) && !w.open(60000));
+      CHECK(w.status(t, 60000) == UnlockWindow::kExpired && !w.confirm(60001) && !w.claim(t, 60001));
+    }
+    {  // unlock_confirmed_expires: confirmed but not claimed within 30 s, it lapses
+      UnlockWindow w;
+      std::string t = w.request(0, ra);
+      w.confirm(4000);
+      CHECK(w.status(t, 33999) == UnlockWindow::kConfirmed);
+      CHECK(w.status(t, 34000) == UnlockWindow::kExpired && !w.claim(t, 34000));
+    }
+    {  // unlock: a second request while one is open cancels both
+      UnlockWindow w;
+      std::string a = w.request(0, ra);
+      std::string b = w.request(1000, rb);
+      CHECK(b.empty() && w.status(a, 1000) == UnlockWindow::kCancelled && !w.open(1000));
+      CHECK(!w.confirm(1500) && !w.claim(a, 1500));
+      std::string c = w.request(5000, rc);  // a fresh one afterwards works
+      CHECK(c.size() == 32 && c != a && w.confirm(6000) && w.claim(c, 6000));
+    }
+    {  // unlock: nothing open, a hold confirms nothing; unknown tokens
+      UnlockWindow w;
+      CHECK(!w.confirm(10) && w.status("42", 10) == UnlockWindow::kUnknown && !w.claim("42", 10));
+    }
+    {  // cookie header parsing
+      CHECK(cookie_value("tonica_s=abc123", "tonica_s") == "abc123");
+      CHECK(cookie_value("x=1; tonica_s=deadbeef; y=2", "tonica_s") == "deadbeef");
+      CHECK(cookie_value("xtonica_s=no; tonica_s=yes", "tonica_s") == "yes");
+      CHECK(cookie_value("x=1", "tonica_s").empty() && cookie_value("", "tonica_s").empty());
     }
   }
   printf(fails ? "%d FAILURE(S)\n" : "all unit tests passed\n", fails);

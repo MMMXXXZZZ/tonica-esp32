@@ -25,6 +25,7 @@ Listenica implements Spotify's protocols itself (clean room). It was modelled on
 | Xtensa HAL headers | (ESP-IDF 5.5.1) | Tensilica Inc. | MIT | `ESP-IDF-COPYRIGHT.rst` |
 | espressif/mdns | 1.14.1 | Espressif Systems | Apache 2.0 | `Apache-2.0.txt` |
 | espressif/led_strip | 3.1.1 | Espressif Systems | Apache 2.0 | `Apache-2.0.txt` |
+| espressif/elf_loader (loads plugins) | 2.1.0 | Espressif Systems | Apache 2.0 | `Apache-2.0.txt` |
 | espressif/usb_host_uac (vendored, **modified**: see `tonica/components/usb_host_uac/MODIFIED.md`) | 1.5.0 | Espressif Systems | Apache 2.0 | `tonica/components/usb_host_uac/LICENSE` |
 | esp_ghota (vendored, **modified**: see `tonica/components/esp_ghota/MODIFIED.md`) | commit 335b330 | Justin Hammond | MIT | `esp_ghota-MIT.txt` |
 | lwjson (bundled with esp_ghota) | — | Tilen Majerle | MIT | `lwjson-MIT.txt` |

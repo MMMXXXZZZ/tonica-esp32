@@ -28,3 +28,8 @@ tonica/managed_components/
 tonica/sdkconfig
 tonica/sdkconfig.old
 tools/
+# plugin projects: downloaded components and generated config (like the firmware's own)
+tonica/plugin_sdk/*/managed_components/
+tonica/plugin_sdk/*/sdkconfig
+tonica/plugin_sdk/*/sdkconfig.old
+tonica/plugin_sdk/*/dependencies.lock

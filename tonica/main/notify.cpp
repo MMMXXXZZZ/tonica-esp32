@@ -1,4 +1,5 @@
 #include "notify.h"
+#include "plugin_host.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -24,8 +25,6 @@
 using namespace listenica;
 
 static const char* TAG = "notify";
-static const char* kTtsUrl = "https://generativelanguage.googleapis.com/v1beta/interactions";
-static const char* kModel = "gemini-3.8-flash-tts";
 
 // ------------------------------------------------------------------ state
 static Player* s_player = nullptr;
@@ -56,7 +55,7 @@ std::string notify_default_voice() { return "Kore"; }
 
 bool notify_enabled() {
   std::lock_guard<std::mutex> l(s_mu);
-  return s_cfg_set && !s_cfg.key.empty();
+  return s_cfg_set && plugin_voice_available();  // Spoken Notifications installed and on
 }
 
 static std::string phrase_text(Phrase p, const NotifyConfig& c) {
@@ -81,13 +80,11 @@ static uint32_t fnv(uint32_t h, const std::string& s) {
   return (h ^ 0xff) * 16777619u;
 }
 
-// One fingerprint per phrase: the model, the voice, the style and that phrase's text. Changing a
+// One fingerprint per phrase: the plugin's voice and that phrase's text. Changing a
 // phrase's text re-renders that phrase only; a new voice or style re-renders them all.
 static uint32_t phrase_hash(Phrase p, const NotifyConfig& c) {
   uint32_t h = fnv(2166136261u, "tnv3");
-  h = fnv(h, kModel);
-  h = fnv(h, c.voice);
-  h = fnv(h, c.style);
+  h = fnv(h, std::to_string(plugin_voice_hash()));  // provider, model, voice, style (the plugin's)
   h = fnv(h, phrase_text(p, c));
   return h ? h : 1;
 }
@@ -270,123 +267,35 @@ static void writer_task(void* arg) {
   vTaskDelete(nullptr);
 }
 
-// ------------------------------------------------------------------ Gemini TTS
-// The longest string value of any "data" key (the audio, base64): its range in the body.
-static bool find_audio_b64(const Bytes& body, size_t& at, size_t& len) {
-  const char* d = (const char*)body.data();
-  size_t n = body.size(), p = 0;
-  len = 0;
-  for (;;) {
-    const char* f = (const char*)memmem(d + p, n - p, "\"data\"", 6);
-    if (!f) break;
-    p = size_t(f - d) + 6;
-    while (p < n && (d[p] == ' ' || d[p] == ':' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) p++;
-    if (p >= n || d[p] != '"') continue;
-    const char* e = (const char*)memchr(d + p + 1, '"', n - p - 1);
-    if (!e) break;
-    size_t l = size_t(e - d) - p - 1;
-    if (l > len) {
-      at = p + 1;
-      len = l;
-    }
-    p = size_t(e - d);
-  }
-  return len > 0;
-}
-
+// ------------------------------------------------------------------ the voice (a plugin)
 // Enough PSRAM for one reply (~0.4 MB base64 + ~0.3 MB decoded + slack)? Without exceptions,
 // a failed allocation aborts, so check first.
 static bool tts_memory_ok() {
   return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= 1200 * 1024;
 }
 
-static std::string api_error(const HttpResponse& r) {
-  if (r.status == 0) return "no connection to Google";
-  if (r.status == 400 || r.status == 401 || r.status == 403) {
-    std::string t = r.text();
-    if (t.find("API_KEY_INVALID") != std::string::npos || t.find("API key not valid") != std::string::npos)
-      return "the API key is not valid";
-    return "Google refused the request (HTTP " + std::to_string(r.status) + ")";
-  }
-  if (r.status == 429) return "Google's rate limit was reached; try again in a minute";
-  return "Google returned HTTP " + std::to_string(r.status);
+// Renders `text` with the Spoken Notifications plugin's voice: 16-bit mono PCM at `rate`
+// (empty on failure, err set; *status = 200 or an HTTP-like status).
+static std::vector<int16_t> tts(const std::string& text, std::string& err, int* status, uint32_t& rate) {
+  std::vector<int16_t> pcm;
+  int st = plugin_voice_speak(text, pcm, rate, err);
+  if (status) *status = st;
+  return pcm;
 }
 
-// Renders `text`; returns 24 kHz mono PCM (empty on failure, err set).
-static std::vector<int16_t> tts(const std::string& key, const std::string& voice, const std::string& style,
-                                const std::string& text, std::string& err, int* http_status = nullptr) {
-  cJSON* j = cJSON_CreateObject();
-  cJSON_AddStringToObject(j, "model", kModel);
-  cJSON* input = cJSON_AddArrayToObject(j, "input");
-  cJSON* ui = cJSON_CreateObject();
-  cJSON_AddItemToArray(input, ui);
-  cJSON_AddStringToObject(ui, "type", "user_input");
-  cJSON* content = cJSON_AddArrayToObject(ui, "content");
-  cJSON* t = cJSON_CreateObject();
-  cJSON_AddItemToArray(content, t);
-  cJSON_AddStringToObject(t, "type", "text");
-  cJSON_AddStringToObject(t, "text", text.c_str());
-  if (!style.empty()) {
-    cJSON* ann = cJSON_AddArrayToObject(t, "annotations");
-    cJSON* a = cJSON_CreateObject();
-    cJSON_AddItemToArray(ann, a);
-    cJSON_AddStringToObject(a, "type", "speech_metadata");
-    cJSON_AddStringToObject(a, "style", style.c_str());
+// Stored phrases are kept at 24 kHz: a voice at another rate is resampled (linear: speech only).
+static void to_24k(std::vector<int16_t>& pcm, uint32_t rate) {
+  if (rate == 24000 || rate == 0 || pcm.empty()) return;
+  size_t n = size_t(uint64_t(pcm.size()) * 24000 / rate);
+  std::vector<int16_t> out(n);
+  for (size_t k = 0; k < n; k++) {
+    uint64_t pos = uint64_t(k) * rate * 256 / 24000;  // source position, 8 fractional bits
+    size_t a = size_t(pos >> 8);
+    int fr = int(pos & 255);
+    int16_t x = pcm[std::min(a, pcm.size() - 1)], y = pcm[std::min(a + 1, pcm.size() - 1)];
+    out[k] = int16_t(x + ((y - x) * fr >> 8));
   }
-  cJSON* rf = cJSON_AddObjectToObject(j, "response_format");
-  cJSON_AddStringToObject(rf, "type", "audio");
-  cJSON* gc = cJSON_AddObjectToObject(j, "generation_config");
-  cJSON* sc = cJSON_AddArrayToObject(gc, "speech_config");
-  cJSON* v = cJSON_CreateObject();
-  cJSON_AddItemToArray(sc, v);
-  cJSON_AddStringToObject(v, "voice", voice.c_str());
-  char* out = cJSON_PrintUnformatted(j);
-  Bytes body(out, out + strlen(out));
-  cJSON_free(out);
-  cJSON_Delete(j);
-
-  HttpClient http;
-  HttpResponse r = http.request("POST", kTtsUrl, {{"Content-Type", "application/json"}, {"x-goog-api-key", key}}, body, 60000);
-  http.close();
-  if (http_status) *http_status = r.status;
-  if (r.status != 200) {
-    err = api_error(r);
-    return {};
-  }
-  size_t at = 0, blen = 0;
-  if (!find_audio_b64(r.body, at, blen)) {
-    err = "no audio in Google's reply";
-    return {};
-  }
-  // decode straight from the reply buffer (no copies of the ~0.4 MB string)
-  size_t olen = 0;
-  mbedtls_base64_decode(nullptr, 0, &olen, r.body.data() + at, blen);
-  Bytes wav(olen);
-  if (!olen || mbedtls_base64_decode(wav.data(), wav.size(), &olen, r.body.data() + at, blen) != 0) {
-    err = "undecodable audio in Google's reply";
-    return {};
-  }
-  wav.resize(olen);
-  Bytes().swap(r.body);
-  // WAV: walk the chunks to "data"; anything else is taken as raw 24 kHz PCM
-  size_t off = 0, len = wav.size();
-  if (wav.size() > 12 && memcmp(wav.data(), "RIFF", 4) == 0) {
-    size_t p = 12;
-    len = 0;
-    while (p + 8 <= wav.size()) {
-      uint32_t n = wav[p + 4] | wav[p + 5] << 8 | wav[p + 6] << 16 | uint32_t(wav[p + 7]) << 24;
-      if (memcmp(&wav[p], "data", 4) == 0) {
-        off = p + 8;
-        len = std::min<size_t>(n, wav.size() - off);
-        break;
-      }
-      p += 8 + n + (n & 1);
-    }
-  }
-  std::vector<int16_t> pcm(len / 2);
-  if (len) memcpy(pcm.data(), wav.data() + off, pcm.size() * 2);
-  if (pcm.empty()) err = "empty audio";
-  return pcm;
+  pcm.swap(out);
 }
 
 // ------------------------------------------------------------------ worker
@@ -397,6 +306,7 @@ static void speak(const std::vector<int16_t>& pcm, uint32_t rate, const std::str
   if (remote(where)) {
     if (s_hooks.to_follower) s_hooks.to_follower(where, pcm.data(), pcm.size(), rate);
   } else if (s_player) {
+    plugin_host_voice_starting();  // a plugin may wake the amplifier first (waits while held)
     s_player->announce(pcm.data(), pcm.size(), rate, where == kEveryone);
   }
 }
@@ -419,6 +329,7 @@ static bool speak_checked(const std::vector<int16_t>& pcm, uint32_t rate, const 
     ESP_LOGW(TAG, "not enough free PSRAM to play %u bytes of speech", unsigned(need));
     return false;
   }
+  plugin_host_voice_starting();  // a plugin may wake the amplifier first (waits while held)
   return s_player->announce(pcm.data(), pcm.size(), rate, where == kEveryone);
 }
 
@@ -526,15 +437,16 @@ static void run_job(const Job& j, const NotifyConfig& c, const uint32_t* want) {
   uint64_t t0 = now_ms();
   int st = 0;
   status_led_fx(LedFx::TtsPending);
-  auto pcm = tts(c.key, c.voice, c.style, text, err, &st);
+  uint32_t rate = 24000;
+  auto pcm = tts(text, err, &st, rate);
   if (pcm.empty()) {
     ESP_LOGW(TAG, "TTS failed: %s", err.c_str());
     led_tts_fail(st == 200 ? -4 : st);  // 200 with no usable audio counts as an unusable reply
     return;
   }
-  ESP_LOGI(TAG, "said \"%s\" (%.1f s audio, rendered in %u ms)", text.c_str(), pcm.size() / 24000.0,
+  ESP_LOGI(TAG, "said \"%s\" (%.1f s audio, rendered in %u ms)", text.c_str(), pcm.size() / double(rate),
            unsigned(now_ms() - t0));
-  if (!speak_checked(pcm, 24000, j.where)) {
+  if (!speak_checked(pcm, rate, j.where)) {
     led_tts_fail(-5);
     return;
   }
@@ -550,7 +462,7 @@ static bool render_step(const NotifyConfig& c, const uint32_t* want) {
     for (auto& pd : s_pending) pend = pend || (pd.idx == i && pd.hash == want[i]);
     if (!stored(i, want) && !pend) todo = i;
   }
-  if (!s_area_ok || c.key.empty() || (todo < 0 && s_pending.empty())) return false;
+  if (!s_area_ok || !plugin_voice_available() || (todo < 0 && s_pending.empty())) return false;
   if (now_ms() < s_backoff_until) return true;
   // store what is rendered once nothing plays; render at most 3 ahead of what is stored
   if (!s_pending.empty() && (todo < 0 || s_pending.size() >= 3 || !s_hooks.may_write_flash || s_hooks.may_write_flash())) {
@@ -585,7 +497,9 @@ static bool render_step(const NotifyConfig& c, const uint32_t* want) {
   }
   std::string err;
   int st = 0;
-  auto pcm = tts(c.key, c.voice, c.style, phrase_text(Phrase(todo), c), err, &st);
+  uint32_t rate = 24000;
+  auto pcm = tts(phrase_text(Phrase(todo), c), err, &st, rate);
+  to_24k(pcm, rate);
   if (pcm.empty()) {
     ESP_LOGW(TAG, "rendering phrase %d failed: %s", todo, err.c_str());
     // a bad key stops until the settings change; anything else retries later
@@ -629,7 +543,7 @@ static void worker(void*) {
     }
     if (have) {
       // stale requests (e.g. queued while offline) are dropped rather than spoken late
-      if (now_ms() - j.queued_ms < 30000 && !c.key.empty()) run_job(j, c, want);
+      if (now_ms() - j.queued_ms < 30000 && plugin_voice_available()) run_job(j, c, want);
       std::lock_guard<std::mutex> l(s_mu);
       s_working = false;
       continue;
@@ -661,7 +575,7 @@ void notify_configure(const NotifyConfig& c) {
   if (changed) s_backoff_until = 0;
   s_cfg = n;
   s_cfg_set = true;
-  ESP_LOGI(TAG, "%s", n.key.empty() ? "off (no API key)" : "on");
+  ESP_LOGI(TAG, "%s", plugin_voice_available() ? "on" : "off (no voice plugin)");
 }
 
 static void enqueue(Job j) {
@@ -690,7 +604,7 @@ bool notify_busy() {
 
 std::string notify_status() {
   std::lock_guard<std::mutex> l(s_mu);
-  if (!s_cfg_set || s_cfg.key.empty()) return "off";
+  if (!s_cfg_set || !plugin_voice_available()) return "off";
   int have = 0;  // s_hdr is the worker's, read here without a lock: a status line can be a step behind
   for (int i = 0; i < int(Phrase::Count); i++) have += stored(i, s_want);
   if (have == int(Phrase::Count)) return "ready";
@@ -718,30 +632,6 @@ static std::string on_net_thread(std::function<std::string()> fn) {
   return r;
 }
 
-// Pulls a JSON string value for `key` inside [b, e); "" if absent.
-static std::string jfield(const std::string& s, size_t b, size_t e, const char* key) {
-  std::string k = std::string("\"") + key + "\"";
-  size_t p = s.find(k, b);
-  if (p == std::string::npos || p >= e) return "";
-  p += k.size();
-  while (p < e && (s[p] == ' ' || s[p] == ':' || s[p] == '\n' || s[p] == '\t' || s[p] == '\r')) p++;
-  if (p >= e || s[p] != '"') return "";
-  std::string out;
-  for (p++; p < e && s[p] != '"'; p++) {
-    if (s[p] == '\\' && p + 1 < e) {
-      p++;
-      if (s[p] == 'u' && p + 4 < e) {  // keep \uXXXX as-is for the browser's JSON parser
-        out += "\\u";
-        continue;
-      }
-      out += s[p] == 'n' ? ' ' : s[p];
-      continue;
-    }
-    out += s[p];
-  }
-  return out;
-}
-
 static void jappend_str(std::string& o, const std::string& v) {
   o += '"';
   for (size_t i = 0; i < v.size(); i++) {
@@ -754,93 +644,15 @@ static void jappend_str(std::string& o, const std::string& v) {
   o += '"';
 }
 
-static std::string voices_json(const std::string& key_in) {
-  std::string key = key_in;
-  if (key.empty()) {
-    std::lock_guard<std::mutex> l(s_mu);
-    key = s_cfg.key;
-  }
-  if (key.empty()) return "{\"ok\":false,\"message\":\"Enter an API key first.\"}";
-  if (s_hooks.online && !s_hooks.online())
-    return "{\"ok\":false,\"message\":\"No internet yet: the voice list loads once Tónica is on your Wi-Fi.\"}";
-  // Compact list: [id, name, language, gender initial, accent]. The full reply is ~850 KB
-  // in 3 pages; parsed by scanning (cJSON would allocate thousands of internal-RAM nodes).
-  std::string out;
-  out.reserve(200 * 1024);
-  out = "{\"ok\":true,\"voices\":[";
-  bool first = true;
-  std::string token;
-  HttpClient http;
-  for (int page = 0; page < 6; page++) {
-    std::string url = "https://generativelanguage.googleapis.com/v1beta/voices?pageSize=1000";
-    if (!token.empty()) url += "&pageToken=" + token;
-    HttpResponse r = http.request("GET", url, {{"x-goog-api-key", key}}, {}, 30000);
-    if (r.status != 200) {
-      http.close();
-      if (page == 0) return "{\"ok\":false,\"message\":\"" + api_error(r) + "\"}";
-      break;  // keep what arrived
-    }
-    std::string s(r.body.begin(), r.body.end());
-    Bytes().swap(r.body);
-    size_t v = s.find("\"voices\"");
-    size_t p = v == std::string::npos ? std::string::npos : s.find('[', v);
-    while (p != std::string::npos) {
-      size_t b = s.find('{', p);
-      if (b == std::string::npos) break;
-      // end of this object: string-aware brace match
-      size_t e = b + 1;
-      int depth = 1;
-      bool str = false;
-      for (; e < s.size() && depth; e++) {
-        char ch = s[e];
-        if (str) {
-          if (ch == '\\') e++;
-          else if (ch == '"') str = false;
-        } else if (ch == '"') str = true;
-        else if (ch == '{') depth++;
-        else if (ch == '}') depth--;
-      }
-      std::string id = jfield(s, b, e, "id");
-      if (!id.empty()) {
-        out += first ? "[" : ",[";
-        first = false;
-        jappend_str(out, id);
-        out += ',';
-        jappend_str(out, jfield(s, b, e, "display_name"));
-        out += ',';
-        jappend_str(out, jfield(s, b, e, "language_code"));
-        out += ',';
-        std::string g = jfield(s, b, e, "gender");
-        jappend_str(out, g.empty() ? "" : g.substr(0, 1));
-        out += ',';
-        jappend_str(out, jfield(s, b, e, "accent"));
-        out += ']';
-      }
-      p = e;
-      size_t close = s.find_first_not_of(" \n\r\t,", p);
-      if (close == std::string::npos || s[close] == ']') break;
-    }
-    token = jfield(s, 0, s.size(), "next_page_token");
-    if (token.empty()) token = jfield(s, 0, s.size(), "nextPageToken");
-    if (token.empty()) break;
-  }
-  http.close();
-  out += "]}";
-  return out;
-}
-
 static std::string preview_json(const std::string& key_in, const std::string& voice, const std::string& style) {
   NotifyConfig c;
   {
     std::lock_guard<std::mutex> l(s_mu);
     c = s_cfg;
   }
-  std::string key = key_in.empty() ? c.key : key_in;
-  ESP_LOGI(TAG, "preview requested (voice %s)", voice.c_str());
-  if (key.empty()) {
-    ESP_LOGW(TAG, "preview: no API key");
-    return "{\"ok\":false,\"message\":\"Enter an API key first.\"}";
-  }
+  (void)key_in, (void)voice, (void)style;  // the plugin's own settings decide the voice
+  if (!plugin_voice_available())
+    return "{\"ok\":false,\"message\":\"Install and switch on Spoken Notifications first.\"}";
   if (s_hooks.online && !s_hooks.online()) {
     ESP_LOGW(TAG, "preview: not online");
     return "{\"ok\":false,\"message\":\"No internet yet.\"}";
@@ -857,28 +669,28 @@ static std::string preview_json(const std::string& key_in, const std::string& vo
     return "{\"ok\":false,\"message\":\"Not enough free memory right now. Try again in a moment.\"}";
   }
   int st = 0;
+  uint32_t rate = 24000;
   status_led_fx(LedFx::TtsPending);
-  auto pcm = tts(key, voice.empty() ? notify_default_voice() : voice, style,
-                 "Hello, this is " + name + ". Now playing? Clair de Lune, by Claude Debussy.", err, &st);
+  auto pcm = tts("Hello, this is " + name + ". Now playing? Clair de Lune, by Claude Debussy.", err, &st, rate);
   if (pcm.empty()) {
     ESP_LOGW(TAG, "preview TTS failed: %s", err.c_str());
     led_tts_fail(st == 200 ? -4 : st);
-    std::string o = "{\"ok\":false,\"message\":";
+    std::string o = "{\"ok\":false,\"status\":" + std::to_string(st) + ",\"message\":";
     jappend_str(o, err);
     return o + "}";
   }
-  if (!speak_checked(pcm, 24000)) {
+  if (!speak_checked(pcm, rate)) {
     led_tts_fail(-5);
     return "{\"ok\":false,\"message\":\"Not enough free memory to play it.\"}";
   }
-  ESP_LOGI(TAG, "preview played (%.1f s audio)", pcm.size() / 24000.0);
+  ESP_LOGI(TAG, "preview played (%.1f s audio)", pcm.size() / double(rate));
   status_led_fx(LedFx::FadeWhite);
-  return "{\"ok\":true}";
+  char ok[96];
+  snprintf(ok, sizeof ok, "{\"ok\":true,\"status\":%d,\"seconds\":%.1f,\"rate\":%u}", st, pcm.size() / double(rate),
+           unsigned(rate));
+  return ok;
 }
 
-std::string notify_voices_json(const std::string& key) {
-  return on_net_thread([key] { return voices_json(key); });
-}
 std::string notify_preview_json(const std::string& key, const std::string& voice, const std::string& style) {
   return on_net_thread([=] { return preview_json(key, voice, style); });
 }

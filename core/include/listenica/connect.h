@@ -39,6 +39,11 @@ struct CtxTrack {
 };
 
 // Thread-safe copy of the Connect state, refreshed after every state publish.
+// Just the playback flags: cheap to copy (no strings), for frequent polling (plugins).
+struct ConnectPlayState {
+  bool active = false, playing = false, paused = false;
+};
+
 struct ConnectSnapshot {
   bool active = false, is_playing = false, is_paused = true, is_buffering = false;
   std::string track_uri, context_uri;
@@ -84,6 +89,7 @@ class Connect {
   std::string preset_context(const std::string& preset_uri);
   void local_deactivate();  // stop and give up the active role
   ConnectSnapshot snapshot();
+  ConnectPlayState play_state();
   int others_online() const { return others_online_; }  // from the last cluster seen
   // Fresh count: re-uploads the state and reads the cluster in Spotify's reply (thread-safe; blocks <= timeout).
   int query_others_online(uint32_t timeout_ms = 3000);

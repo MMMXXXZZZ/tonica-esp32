@@ -191,7 +191,7 @@ void net_services_start(const std::string& hostname, const std::string& ota_toke
   cfg.stack_size = 8192;
   cfg.task_priority = 3;  // below the download tasks (5): /status, /log and OTA wait while a track loads
   cfg.core_id = 0;  // keep core 1 free for the audio path
-  cfg.max_uri_handlers = 28;  // + Wi-Fi setup page and captive-portal checks while the hotspot runs, + /remote/*, /update (25 in use)
+  cfg.max_uri_handlers = 40;  // setup page (8, always) + captive-portal checks (7, hotspot) + /remote/*, /remote/<plugin>, /update: 34 at most
   cfg.recv_wait_timeout = 10;
   httpd_handle_t srv = nullptr;
   if (httpd_start(&srv, &cfg) != ESP_OK) {

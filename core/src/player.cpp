@@ -594,6 +594,13 @@ void Player::pcm_reset(std::shared_ptr<Resolved> track, uint64_t base_frames) {
 
 bool Player::pcm_push(const int16_t*, size_t) { return true; }  // (unused; kept for ABI clarity)
 
+void Player::begin_start() {
+  start_pending_ = true;
+  if (!hold_.enabled()) return;
+  uint32_t gen = hold_.arm(int64_t(now_ms()));
+  if (start_fn_) start_fn_(gen, start_ctx_);
+}
+
 void Player::output_loop() {
   std::vector<int16_t> buf(1024 * 2);
   bool outputting = false, rebuffering = false;
@@ -668,7 +675,8 @@ void Player::output_loop() {
       group_idle();
       outputting = false;
       if (faded_out_) fade_g_ = 0;  // paused with a fade: fade back in on play
-      if (voice_alone()) continue;  // nothing playing: a notification plays on its own
+      // nothing playing: a notification plays on its own, unless a plugin holds the output (amp warming up)
+      if (!hold_.held(int64_t(now_ms())) && voice_alone()) continue;
       sleep_ms(10);
       continue;
     }
@@ -679,6 +687,18 @@ void Player::output_loop() {
       fade_g_ = 65535;  // loads, seeks and skips start at full level
       outputting = false;
       rebuffering = false;
+    }
+    // a plugin holds the start (e.g. an amplifier warming up): the decoder keeps filling the PCM ring,
+    // nothing is consumed (music or voice), followers wait with us; the hold ends by itself after 6 s
+    if (hold_.held(int64_t(now_ms()))) {
+      group_idle();
+      outputting = false;
+      if (fade_out_req_) {  // paused while held: nothing to fade, let the pause complete at once
+        fade_g_ = 0;
+        faded_out_ = true;
+      }
+      sleep_ms(5);
+      continue;
     }
     // after an underrun, rebuffer most of the PCM ring (~6 s) before resuming (few long gaps beat many short ones)
     if (rebuffering) {
@@ -764,6 +784,8 @@ void Player::output_loop() {
     }
     sink_->write(buf.data(), frames);
     outputting = true;
+    last_out_ms_ = now_ms();
+    if (start_pending_.exchange(false)) emit(PlayerEvent::OutputStarted, current_uri());
     if (group_)  // the end of this block becomes audible once the sink's buffered frames have played
       group_->anchor(gen, consumed_end, now_us() + int64_t(sink_->latency_frames()) * 1000000 / kRate, true, volume_.load());
   }
@@ -780,6 +802,9 @@ void Player::run() {
         thread_done_ = true;
         return;
       case Cmd::Load: {
+        // a skip, or an advance right after audio stopped (end of a track with no gapless next, the
+        // automatic skip after a failed load): the amplifier is still warm, no new start
+        load_was_playing_ = playing_ || now_ms() - last_out_ms_.load() < 5000;
         playing_ = false;
         loaded_ = false;
         ring_.reset();
@@ -836,6 +861,8 @@ bool Player::decode_track(std::shared_ptr<Resolved> track, uint32_t start_ms, bo
   std::vector<int16_t> pending;  // decoded PCM not yet in the ring
   size_t pending_off = 0;
   decoder_active_ = true;
+  if (start_playing && !load_was_playing_) begin_start();
+  load_was_playing_ = false;
   playing_ = start_playing;
   sink_->set_paused(!start_playing);
 #if LISTENICA_DIAG
@@ -849,6 +876,7 @@ bool Player::decode_track(std::shared_ptr<Resolved> track, uint32_t start_ms, bo
   auto handle_play_pause = [&](const Cmd& c) {
     if (c.kind == Cmd::Play) {
       if (!playing_) {
+        begin_start();
         playing_ = true;
         sink_->set_paused(false);
         emit(PlayerEvent::Playing, current_uri());

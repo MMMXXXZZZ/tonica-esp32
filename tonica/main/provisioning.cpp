@@ -12,6 +12,7 @@
 #include "nvs_flash.h"
 #include "listenica/platform.h"
 #include "wifi_setup.h"
+#include "plugin_host.h"
 
 static const char* TAG = "provision";
 static WifiSetupHooks s_setup;  // set by main once Wi-Fi is up; empty until then
@@ -310,6 +311,10 @@ static void handle_line(ConsoleCtx* ctx, const std::string& line) {
     auto* body = new std::string;
     std::getline(is, *body);
     listenica::spawn_thread("setup_pv", 8192, true, 3, setup_preview_task, body);
+  } else if (cmd == "plugin") {  // plugin [<id> <args>]: list plugins, or a plugin's own commands
+    std::string rest;
+    std::getline(is, rest);
+    plugin_host_console(rest.c_str());
   } else if (cmd == "status") {
     if (ctx->on_status) ctx->on_status();
   } else if (cmd == "reboot") {

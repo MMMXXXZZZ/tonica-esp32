@@ -15,6 +15,7 @@
 #include <string>
 #include "listenica/ap_session.h"
 #include "listenica/audio_sink.h"
+#include "listenica/output_hold.h"
 #include "listenica/ring.h"
 #include "listenica/spclient.h"
 
@@ -33,7 +34,9 @@ struct PlayerStats {
 };
 
 // TrackChanged: a gapless transition to the track set with set_next() (uri = new track).
-enum class PlayerEvent { Loading, Playing, Paused, EndOfTrack, LoadFailed, Stopped, PositionCorrected, TrackChanged };
+// OutputStarted: the first audio of a silent->playing start reached the sink (after any output hold).
+enum class PlayerEvent { Loading, Playing, Paused, EndOfTrack, LoadFailed, Stopped, PositionCorrected, TrackChanged,
+                         OutputStarted };
 
 struct PlayerConfig {
   int preferred_format = OGG_VORBIS_160;  // OGG_VORBIS_96/160/320
@@ -82,6 +85,15 @@ class Player {
   void inject_resolved(const std::string& uri, const TrackMeta& meta, const uint8_t key[16],
                        const std::vector<std::string>& urls);
 
+  // Output hold (plugins): armed on every silent->playing start (a load that plays while nothing
+  // played, or a resume), never on skips, seeks or gapless changes while playing. The listener runs
+  // synchronously on the player thread right after arming, only while the hold is enabled: queue work only.
+  OutputHold& output_hold() { return hold_; }
+  void set_start_listener(void (*fn)(uint32_t gen, void* ctx), void* ctx) {
+    start_ctx_ = ctx;
+    start_fn_ = fn;
+  }
+
   uint32_t position_ms();
   bool is_playing() const { return playing_; }
   void set_group(GroupServer* g) { group_ = g; }
@@ -121,6 +133,13 @@ class Player {
   std::condition_variable cv_;
   std::deque<Cmd> cmds_;
   std::atomic<bool> playing_{false}, loaded_{false}, quit_{false}, thread_done_{false};
+  OutputHold hold_;
+  void (*start_fn_)(uint32_t, void*) = nullptr;
+  void* start_ctx_ = nullptr;
+  std::atomic<bool> start_pending_{false};  // emit OutputStarted at the next audio written
+  bool load_was_playing_ = false;           // audible when the current Load arrived (a skip)
+  std::atomic<uint64_t> last_out_ms_{0};    // last time audio reached the sink
+  void begin_start();                       // silent -> playing: arm the hold, tell the listener
   std::atomic<uint16_t> volume_{0xffff};
   // Announcement overlay (44.1 kHz mono) and fades; gains are Q16, output thread only.
   std::mutex refused_mu_;

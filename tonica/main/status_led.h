@@ -64,6 +64,8 @@ enum class LedFx : uint8_t {
   GroupHold,     // 3 presses + hold: release = Sinfónica (aubergine, brighter)
   GroupPending,  // looking for the other Tónicas: aubergine breathing (until replaced, max 10 s)
   TtsPending,    // a spoken notification is being rendered: slow dim white breathing (until replaced, max 90 s)
+  UnlockWait,    // the setup page on the home network waits for a button hold: blue breathing (max 61 s)
+  UnlockHold,    // holding to unlock it: blue fading to off over 3 s (off = unlocked)
   TtsFail,       // it failed: level = red blink count (1 no answer, 2 refused, 3 rate limit,
                  // 4 unusable reply, 5 no memory / too long), shown twice
 };

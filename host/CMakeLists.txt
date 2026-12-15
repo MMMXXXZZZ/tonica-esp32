@@ -89,6 +89,15 @@ endif()
 
 add_executable(unit_tests unit_tests.cpp)
 target_link_libraries(unit_tests listenica_core)
+# Tónica plugin logic without ESP-IDF includes: tested here, built into the firmware as is.
+set(TONICA_PLUGINS ${CMAKE_CURRENT_LIST_DIR}/../tonica/main/plugins)
+target_include_directories(unit_tests PRIVATE ${TONICA_PLUGINS} ${TONICA_PLUGINS}/compulink ${TONICA_PLUGINS}/..)
+target_sources(unit_tests PRIVATE ${TONICA_PLUGINS}/plugin_settings.cpp ${TONICA_PLUGINS}/plugin_events.cpp
+                                  ${TONICA_PLUGINS}/compulink/cl_decode.cpp ${TONICA_PLUGINS}/compulink/cl_logic.cpp
+                                  ${TONICA_PLUGINS}/../setup_auth.cpp)
+if(MSVC)
+  target_compile_options(unit_tests PRIVATE /utf-8)
+endif()
 
 add_executable(listenica_bench bench.cpp)  # decode benchmark (host only)
 target_link_libraries(listenica_bench listenica_core)

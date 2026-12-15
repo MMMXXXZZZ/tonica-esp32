@@ -69,7 +69,5 @@ std::string notify_default_voice();
 std::string notify_status();  // for /status: phrases=<n>/<total> etc.
 
 // Setup page helpers (blocking; run on the HTTP server task).
-// Voices: {"ok":true,"voices":[[id,name,lang,gender,accent],...]} or {"ok":false,"message":...}.
-std::string notify_voices_json(const std::string& key);
 // Speaks a sample with these settings now; {"ok":true} or {"ok":false,"message":...}.
 std::string notify_preview_json(const std::string& key, const std::string& voice, const std::string& style);

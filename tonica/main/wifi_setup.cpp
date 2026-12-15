@@ -2,15 +2,22 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <ctime>
+#include <mutex>
+#include <strings.h>
 #include <vector>
+#include "cJSON.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include "nvs.h"
+#include "setup_auth.h"
 #include "listenica/zeroconf.h"
 #include "status_led.h"
 
@@ -24,6 +31,13 @@ httpd_handle_t s_srv = nullptr;
 std::string s_ap_ssid;
 std::vector<std::pair<std::string, int>> s_networks;  // ssid, rssi
 esp_netif_t* s_ap_netif = nullptr;
+// Home-network access (wifi_setup_lan_start): the routes stay registered; a browser needs a session
+// from a button-confirmed unlock. The hotspot itself (someone at the speaker) needs none.
+std::atomic<bool> s_lan{false};
+std::mutex s_auth_mu;
+SetupSessions s_sessions;
+UnlockWindow s_unlock;
+bool s_sessions_loaded = false;
 
 const char* kCaptivePaths[] = {"/", "/generate_204", "/gen_204", "/hotspot-detect.html", "/connecttest.txt",
                                "/ncsi.txt", "/library/test/success.html"};
@@ -75,10 +89,20 @@ std::string json_escape(const std::string& s) {
 
 esp_err_t send_json(httpd_req_t* req, const std::string& j, int status = 200) {
   if (status != 200)
-    httpd_resp_set_status(req, status == 503 ? "503 Service Unavailable" : status == 403 ? "403 Forbidden" : "400 Bad Request");
+    httpd_resp_set_status(req, status == 503   ? "503 Service Unavailable"
+                               : status == 403 ? "403 Forbidden"
+                               : status == 401 ? "401 Unauthorized"
+                               : status == 409 ? "409 Conflict"
+                                               : "400 Bad Request");
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, j.data(), j.size());
+}
+
+bool via_hotspot(httpd_req_t* req);
+bool authorized(httpd_req_t* req);
+esp_err_t locked(httpd_req_t* req) {
+  return send_json(req, "{\"ok\":false,\"locked\":true,\"message\":\"Unlock Tónica's settings first.\"}", 401);
 }
 
 esp_err_t h_page(httpd_req_t* req) {  // EMBED_TXTFILES appends a NUL: not part of the page
@@ -88,6 +112,7 @@ esp_err_t h_page(httpd_req_t* req) {  // EMBED_TXTFILES appends a NUL: not part 
 }
 
 esp_err_t h_state(httpd_req_t* req) {
+  if (!authorized(req)) return locked(req);
   std::string nets = "[";
   for (auto& n : s_networks) {
     if (nets.size() > 1) nets += ",";
@@ -95,10 +120,12 @@ esp_err_t h_state(httpd_req_t* req) {
   }
   nets += "]";
   std::string st = s_hooks.state_json ? s_hooks.state_json() : "{}";
-  return send_json(req, "{\"networks\":" + nets + (st.size() > 2 ? "," + st.substr(1) : "}"));
+  std::string access = std::string(",\"access\":\"") + (via_hotspot(req) ? "hotspot" : "lan") + "\"";
+  return send_json(req, "{\"networks\":" + nets + access + (st.size() > 2 ? "," + st.substr(1) : "}"));
 }
 
 esp_err_t h_playlists(httpd_req_t* req) {
+  if (!authorized(req)) return locked(req);
   int status = 503;
   std::string j = s_hooks.playlists_json ? s_hooks.playlists_json(status) : "{\"error\":\"unavailable\"}";
   return send_json(req, j, status);
@@ -118,15 +145,19 @@ static bool read_body(httpd_req_t* req, std::string& body, int max) {
   return true;
 }
 
-esp_err_t h_voices(httpd_req_t* req) {
-  std::string body;
-  if (!read_body(req, body, 1024)) return send_json(req, "{\"ok\":false,\"message\":\"Bad request.\"}", 400);
-  return send_json(req, s_hooks.voices_json ? s_hooks.voices_json(body) : "{\"ok\":false}");
+// POSTs that change something must be JSON: a plain web form can't send that (no preflight is ever
+// granted), so another site can't post to the speaker even if a browser ignored SameSite.
+bool json_request(httpd_req_t* req) {
+  char ct[40] = {0};
+  return httpd_req_get_hdr_value_str(req, "Content-Type", ct, sizeof ct) == ESP_OK &&
+         strncasecmp(ct, "application/json", 16) == 0;
 }
 
 esp_err_t h_preview(httpd_req_t* req) {
+  if (!authorized(req)) return locked(req);
   std::string body;
-  if (!read_body(req, body, 2048)) return send_json(req, "{\"ok\":false,\"message\":\"Bad request.\"}", 400);
+  if (!json_request(req) || !read_body(req, body, 2048))
+    return send_json(req, "{\"ok\":false,\"message\":\"Bad request.\"}", 400);
   return send_json(req, s_hooks.preview_json ? s_hooks.preview_json(body) : "{\"ok\":false}");
 }
 
@@ -139,7 +170,7 @@ esp_err_t h_captive(httpd_req_t* req) {  // OS connectivity checks and "/" -> th
 void close_task(void* arg) {  // after the reply has reached the phone
   bool reboot = arg != nullptr;
   vTaskDelay(pdMS_TO_TICKS(1500));
-  stop();
+  if (s_active) stop();
   if (reboot && s_hooks.reboot) s_hooks.reboot();
   vTaskDelete(nullptr);
 }
@@ -162,9 +193,120 @@ bool via_hotspot(httpd_req_t* req) {
   return false;
 }
 
+int64_t mono_ms() { return esp_timer_get_time() / 1000; }
+
+void sessions_load() {  // under s_auth_mu
+  if (s_sessions_loaded) return;
+  s_sessions_loaded = true;
+  nvs_handle_t h;
+  if (nvs_open("soloist", NVS_READONLY, &h) != ESP_OK) return;
+  char buf[256];
+  size_t n = sizeof buf;
+  if (nvs_get_str(h, "setupsess", buf, &n) == ESP_OK) s_sessions.load(buf);
+  nvs_close(h);
+}
+
+void sessions_save() {  // under s_auth_mu; called from the web server task (internal-RAM stack)
+  nvs_handle_t h;
+  if (nvs_open("soloist", NVS_READWRITE, &h) != ESP_OK) return;
+  std::string v = s_sessions.save();
+  if (v.empty()) nvs_erase_key(h, "setupsess");
+  else nvs_set_str(h, "setupsess", v.c_str());
+  nvs_commit(h);
+  nvs_close(h);
+}
+
+// From the hotspot (someone at the speaker), always; from the home network, with a session cookie.
+bool authorized(httpd_req_t* req) {
+  if (via_hotspot(req)) return true;
+  size_t n = httpd_req_get_hdr_value_len(req, "Cookie");
+  if (n == 0 || n > 1024) return false;
+  std::string c(n + 1, '\0');
+  if (httpd_req_get_hdr_value_str(req, "Cookie", &c[0], n + 1) != ESP_OK) return false;
+  c.resize(n);
+  std::lock_guard<std::mutex> l(s_auth_mu);
+  sessions_load();
+  int64_t now = int64_t(time(nullptr));
+  if (s_sessions.settle(now)) sessions_save();  // issued before SNTP: their 30 days start now
+  return s_sessions.valid(cookie_value(c, "tonica_s"), now);
+}
+
+// POST /setup/lock: this browser's session ends ("Lock now"); other browsers keep theirs.
+esp_err_t h_lock(httpd_req_t* req) {
+  if (!json_request(req)) return send_json(req, "{\"ok\":false,\"message\":\"Bad request.\"}", 400);
+  size_t n = httpd_req_get_hdr_value_len(req, "Cookie");
+  if (n > 0 && n <= 1024) {
+    std::string c(n + 1, '\0');
+    if (httpd_req_get_hdr_value_str(req, "Cookie", &c[0], n + 1) == ESP_OK) {
+      c.resize(n);
+      std::lock_guard<std::mutex> l(s_auth_mu);
+      sessions_load();
+      if (s_sessions.revoke(cookie_value(c, "tonica_s"))) sessions_save();
+    }
+  }
+  httpd_resp_set_hdr(req, "Set-Cookie", "tonica_s=; Max-Age=0; Path=/setup; HttpOnly; SameSite=Strict");
+  ESP_LOGI(TAG, "setup locked by a browser");
+  return send_json(req, "{\"ok\":true}");
+}
+
+// POST /setup/unlock: open a 60 s window for the button. JSON only, so a web page can't open (and
+// thereby cancel) windows behind the owner's back.
+esp_err_t h_unlock_post(httpd_req_t* req) {
+  char ct[40] = {0};
+  if (httpd_req_get_hdr_value_str(req, "Content-Type", ct, sizeof ct) != ESP_OK || strncasecmp(ct, "application/json", 16) != 0)
+    return send_json(req, "{\"ok\":false,\"message\":\"Bad request.\"}", 400);
+  if (via_hotspot(req)) return send_json(req, "{\"ok\":true,\"status\":\"ok\"}");  // nothing to unlock there
+  std::string token;
+  {
+    uint8_t rnd[16];
+    esp_fill_random(rnd, sizeof rnd);
+    std::lock_guard<std::mutex> l(s_auth_mu);
+    token = s_unlock.request(mono_ms(), rnd);
+  }
+  if (token.empty()) {  // another browser asked at the same time: nobody gets this window
+    status_led_fx(LedFx::None);
+    ESP_LOGW(TAG, "setup unlock: two requests at once, both cancelled");
+    return send_json(req, "{\"ok\":false,\"status\":\"cancelled\"}", 409);
+  }
+  status_led_fx(LedFx::UnlockWait);
+  ESP_LOGI(TAG, "setup unlock: waiting for the button (60 s)");
+  return send_json(req, "{\"ok\":true,\"token\":\"" + token + "\",\"seconds\":60}");  // only this browser knows it
+}
+
+// GET /setup/unlock?t=<token>: pending / cancelled / expired / ok (sets the session cookie, once).
+esp_err_t h_unlock_get(httpd_req_t* req) {
+  char q[64] = {0}, v[40] = {0};
+  std::string id;
+  if (httpd_req_get_url_query_str(req, q, sizeof q) == ESP_OK && httpd_query_key_value(q, "t", v, sizeof v) == ESP_OK)
+    id = v;
+  std::string token;
+  UnlockWindow::Status st;
+  {
+    std::lock_guard<std::mutex> l(s_auth_mu);
+    int64_t now = mono_ms();
+    st = s_unlock.status(id, now);
+    if (st == UnlockWindow::kConfirmed && s_unlock.claim(id, now)) {
+      sessions_load();
+      uint8_t rnd[16];
+      esp_fill_random(rnd, sizeof rnd);
+      token = s_sessions.issue(int64_t(time(nullptr)), rnd);
+      sessions_save();
+    }
+  }
+  if (!token.empty()) {
+    std::string cookie = "tonica_s=" + token + "; Max-Age=2592000; Path=/setup; HttpOnly; SameSite=Strict";
+    httpd_resp_set_hdr(req, "Set-Cookie", cookie.c_str());
+    ESP_LOGI(TAG, "setup unlocked for a browser");
+    return send_json(req, "{\"ok\":true,\"status\":\"ok\"}");
+  }
+  static const char* const kNames[] = {"unknown", "pending", "claimed", "cancelled", "expired"};
+  return send_json(req, std::string("{\"ok\":false,\"status\":\"") + kNames[st] + "\"}");
+}
+
 esp_err_t h_save(httpd_req_t* req) {
+  if (!authorized(req)) return locked(req);
   int len = req->content_len;
-  if (len <= 0 || len > 4096) return send_json(req, "{\"ok\":false,\"message\":\"Bad request.\"}", 400);
+  if (!json_request(req) || len <= 0 || len > 4096) return send_json(req, "{\"ok\":false,\"message\":\"Bad request.\"}", 400);
   std::string body(len, '\0');
   int got = 0;
   while (got < len) {
@@ -172,18 +314,27 @@ esp_err_t h_save(httpd_req_t* req) {
     if (r <= 0) return ESP_FAIL;
     got += r;
   }
-  // a new owner needs someone at the speaker: on its hotspot (button hold) or its USB cable
-  if (body.find("\"change_owner\"") != std::string::npos && !via_hotspot(req))
+  // a new owner needs someone at the speaker: on its hotspot (button hold) or its USB cable. Decided on
+  // the parsed JSON: a text search misses a key written with escapes ("chang\u0065_owner").
+  bool change_owner = false;
+  if (cJSON* pj = cJSON_Parse(body.c_str())) {
+    change_owner = cJSON_GetObjectItem(pj, "change_owner") != nullptr;
+    cJSON_Delete(pj);
+  }
+  if (change_owner && !via_hotspot(req))
     return send_json(req, "{\"ok\":false,\"message\":\"Change the owner from Tónica's own hotspot.\"}", 403);
   bool close = false, reboot = false;
-  status_led_fx(LedFx::PendingWhite);
+  bool hotspot = s_active;  // the LED and closing belong to the hotspot; the home network just saves
+  if (hotspot) status_led_fx(LedFx::PendingWhite);
   std::string reply = s_hooks.save ? s_hooks.save(body, close, reboot) : "{\"ok\":false}";
   esp_err_t e = send_json(req, reply);
-  if (close) {
+  if (hotspot && close) {
     s_done = true;
     status_led_fx(LedFx::GreenFlash);
     xTaskCreatePinnedToCore(close_task, "setup_close", 3072, reboot ? (void*)1 : nullptr, 3, nullptr, 0);
-  } else {
+  } else if (!hotspot && reboot) {  // e.g. a new name or quality from the home network
+    xTaskCreatePinnedToCore(close_task, "setup_close", 3072, (void*)1, 3, nullptr, 0);
+  } else if (hotspot) {
     status_led_fx(s_clients > 0 ? LedFx::CyanBreathe : LedFx::CyanBlink);
   }
   return e;
@@ -234,12 +385,13 @@ void on_ap_event(void*, esp_event_base_t, int32_t id, void*) {
 
 void stop() {
   for (const char* p : kCaptivePaths) httpd_unregister_uri_handler(s_srv, p, HTTP_GET);
-  httpd_unregister_uri_handler(s_srv, "/setup", HTTP_GET);
-  httpd_unregister_uri_handler(s_srv, "/setup/state", HTTP_GET);
-  httpd_unregister_uri_handler(s_srv, "/setup/playlists", HTTP_GET);
-  httpd_unregister_uri_handler(s_srv, "/setup/save", HTTP_POST);
-  httpd_unregister_uri_handler(s_srv, "/setup/voices", HTTP_POST);
-  httpd_unregister_uri_handler(s_srv, "/setup/preview", HTTP_POST);
+  if (!s_lan) {  // the home-network page keeps them
+    httpd_unregister_uri_handler(s_srv, "/setup", HTTP_GET);
+    httpd_unregister_uri_handler(s_srv, "/setup/state", HTTP_GET);
+    httpd_unregister_uri_handler(s_srv, "/setup/playlists", HTTP_GET);
+    httpd_unregister_uri_handler(s_srv, "/setup/save", HTTP_POST);
+    httpd_unregister_uri_handler(s_srv, "/setup/preview", HTTP_POST);
+  }
   esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, on_ap_event);
   esp_event_handler_unregister(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED, on_ap_event);
   s_stop = true;
@@ -274,9 +426,51 @@ void wifi_setup_stop() {
   ESP_LOGI(TAG, "hotspot closed");
 }
 
+const httpd_uri_t kRoutes[] = {
+    {.uri = "/setup", .method = HTTP_GET, .handler = h_page, .user_ctx = nullptr},
+    {.uri = "/setup/state", .method = HTTP_GET, .handler = h_state, .user_ctx = nullptr},
+    {.uri = "/setup/playlists", .method = HTTP_GET, .handler = h_playlists, .user_ctx = nullptr},
+    {.uri = "/setup/save", .method = HTTP_POST, .handler = h_save, .user_ctx = nullptr},
+    {.uri = "/setup/preview", .method = HTTP_POST, .handler = h_preview, .user_ctx = nullptr},
+};
+
+void wifi_setup_lan_start(httpd_handle_t srv, WifiSetupHooks hooks) {
+  if (!srv || s_lan) return;
+  if (!s_active) s_hooks = std::move(hooks);  // the hotspot set the same hooks already
+  s_srv = srv;
+  for (auto& r : kRoutes) httpd_register_uri_handler(srv, &r);  // already there if the hotspot runs: fine
+  const httpd_uri_t unlock[] = {
+      {.uri = "/setup/unlock", .method = HTTP_POST, .handler = h_unlock_post, .user_ctx = nullptr},
+      {.uri = "/setup/unlock", .method = HTTP_GET, .handler = h_unlock_get, .user_ctx = nullptr},
+      {.uri = "/setup/lock", .method = HTTP_POST, .handler = h_lock, .user_ctx = nullptr},
+  };
+  for (auto& r : unlock) httpd_register_uri_handler(srv, &r);
+  s_lan = true;
+  ESP_LOGI(TAG, "setup page on the home network: http://<name>.local/setup (unlock with the button)");
+}
+
+bool setup_authorized(httpd_req_t* req) { return authorized(req); }
+
+bool setup_unlock_waiting() {
+  std::lock_guard<std::mutex> l(s_auth_mu);
+  return s_unlock.open(mono_ms());
+}
+
+bool setup_unlock_confirm() {
+  std::lock_guard<std::mutex> l(s_auth_mu);
+  return s_unlock.confirm(mono_ms());
+}
+
+void setup_sessions_clear() {
+  std::lock_guard<std::mutex> l(s_auth_mu);
+  sessions_load();
+  s_sessions.clear();
+  sessions_save();
+}
+
 bool wifi_setup_start(httpd_handle_t srv, const std::string& device_id, uint32_t timeout_s, WifiSetupHooks hooks) {
   if (s_active.exchange(true) || !srv) return false;
-  s_hooks = std::move(hooks);
+  if (!s_lan) s_hooks = std::move(hooks);  // never swapped while the home-network page may be using them
   s_srv = srv;
   s_stop = s_done = false;
   s_clients = 0;
@@ -296,15 +490,8 @@ bool wifi_setup_start(httpd_handle_t srv, const std::string& device_id, uint32_t
 
   esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STACONNECTED, on_ap_event, nullptr);
   esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_STADISCONNECTED, on_ap_event, nullptr);
-  const httpd_uri_t routes[] = {
-      {.uri = "/setup", .method = HTTP_GET, .handler = h_page, .user_ctx = nullptr},
-      {.uri = "/setup/state", .method = HTTP_GET, .handler = h_state, .user_ctx = nullptr},
-      {.uri = "/setup/playlists", .method = HTTP_GET, .handler = h_playlists, .user_ctx = nullptr},
-      {.uri = "/setup/save", .method = HTTP_POST, .handler = h_save, .user_ctx = nullptr},
-      {.uri = "/setup/voices", .method = HTTP_POST, .handler = h_voices, .user_ctx = nullptr},
-      {.uri = "/setup/preview", .method = HTTP_POST, .handler = h_preview, .user_ctx = nullptr},
-  };
-  for (auto& r : routes) httpd_register_uri_handler(srv, &r);
+  if (!s_lan)
+    for (auto& r : kRoutes) httpd_register_uri_handler(srv, &r);
   for (const char* path : kCaptivePaths) {
     httpd_uri_t c = {.uri = path, .method = HTTP_GET, .handler = h_captive, .user_ctx = nullptr};
     httpd_register_uri_handler(srv, &c);

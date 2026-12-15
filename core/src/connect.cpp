@@ -1155,7 +1155,8 @@ void Connect::handle_player_event(PlayerEvent pe, const std::string& uri) {
       break;
     }
     case PlayerEvent::Playing:
-      is_buffering_ = false;
+      // a plugin may hold the output (amp warm-up): buffering until OutputStarted says audio flows
+      is_buffering_ = player_->output_hold().held(int64_t(now_ms()));
       is_paused_ = false;
       is_playing_ = true;
       duration_ms_ = player_->current_meta().duration_ms;
@@ -1193,6 +1194,10 @@ void Connect::handle_player_event(PlayerEvent pe, const std::string& uri) {
       break;
     }
     case PlayerEvent::PositionCorrected:
+      break;
+    case PlayerEvent::OutputStarted:  // audio reached the sink (after any plugin hold): no longer buffering
+      if (!is_buffering_) return;
+      is_buffering_ = false;
       break;
     default:
       return;
@@ -1545,6 +1550,15 @@ void Connect::local_deactivate() {
 ConnectSnapshot Connect::snapshot() {
   std::lock_guard<std::mutex> l(snap_mu_);
   return snap_;
+}
+
+ConnectPlayState Connect::play_state() {
+  std::lock_guard<std::mutex> l(snap_mu_);
+  ConnectPlayState p;
+  p.active = snap_.active;
+  p.playing = snap_.is_playing;
+  p.paused = snap_.is_paused;
+  return p;
 }
 
 void Connect::update_snapshot() {

@@ -553,6 +553,24 @@ static int cmd_mockconnect() {
     cJSON_Delete(j);
     return true;
   });
+  // --testhold <ms>: every silent->playing start holds the output that long (plugin hold test);
+  // the log shows which commands armed it (skips and seeks must not).
+  static int s_hold_ms = atoi(opt("testhold", "0").c_str());
+  if (s_hold_ms > 0) {
+    player.output_hold().set_enabled(true);
+    player.set_start_listener(
+        [](uint32_t gen, void* p) {
+          auto* pl = static_cast<Player*>(p);
+          pl->output_hold().add_holder(gen);  // synchronously, before audio can flow
+          SLOGI(TAG, "HOLD armed gen=%u", (unsigned)gen);
+          std::thread([pl, gen] {
+            sleep_ms(uint32_t(s_hold_ms));
+            pl->output_hold().release(gen);
+            SLOGI(TAG, "HOLD released gen=%u", (unsigned)gen);
+          }).detach();
+        },
+        &player);
+  }
   ConnectConfig cc;
   cc.name = opt("name", "Tónica Mock");
   cc.device_id = device_id();

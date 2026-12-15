@@ -3,6 +3,8 @@
 #include <cstring>
 #include <strings.h>
 #include <mutex>
+#include <string>
+#include <vector>
 #include "cJSON.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -11,6 +13,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "listenica/version.h"
+#include "plugin_host.h"
 #include "status_led.h"
 
 static const char* TAG = "remote";
@@ -341,6 +344,45 @@ static esp_err_t h_cmd_get(httpd_req_t* req) {
 
 static esp_err_t h_state(httpd_req_t* req) { return disabled(req) ? ESP_OK : send_json(req, state_json()); }
 
+// POST /remote/<plugin id>?cmd=... (or the same keys in a JSON body): a plugin's own remote commands,
+// e.g. /remote/compulink?cmd=volume_up. POST + JSON only, like /remote/cmd: a web page can't send it.
+static esp_err_t h_plugin(httpd_req_t* req) {
+  if (disabled(req)) return ESP_OK;
+  char ct[40] = {0};
+  if (httpd_req_get_hdr_value_str(req, "Content-Type", ct, sizeof ct) != ESP_OK || strncasecmp(ct, "application/json", 16) != 0) {
+    httpd_resp_set_status(req, "415 Unsupported Media Type");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"POST with Content-Type: application/json\"}");
+  }
+  char q[160] = {0};
+  httpd_req_get_url_query_str(req, q, sizeof q);
+  std::string query = q;
+  if (req->content_len > 0 && req->content_len < 512) {  // JSON body keys become query keys
+    std::string body(req->content_len, '\0');
+    int got = 0;
+    while (got < int(body.size())) {
+      int r = httpd_req_recv(req, &body[got], body.size() - got);
+      if (r <= 0) break;
+      got += r;
+    }
+    if (cJSON* j = cJSON_Parse(body.c_str())) {
+      for (cJSON* it = j->child; it; it = it->next)
+        if (cJSON_IsString(it) && it->string)
+          query += std::string(query.empty() ? "" : "&") + it->string + "=" + it->valuestring;
+      cJSON_Delete(j);
+    }
+  }
+  const char* id = req->uri + strlen("/remote/");
+  std::string pid(id, strcspn(id, "?"));
+  char out[256] = {0};
+  int status = plugin_host_remote(pid.c_str(), query.c_str(), out, sizeof out);
+  const char* st = status == 200 ? "200 OK" : status == 400 ? "400 Bad Request" : status == 409 ? "409 Conflict" : "404 Not Found";
+  httpd_resp_set_status(req, st);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_sendstr(req, out);
+}
+
 void remote_control_start(httpd_handle_t srv, RemoteHooks hooks) {
   if (!srv || s_q) return;
   s_h = std::move(hooks);
@@ -355,5 +397,11 @@ void remote_control_start(httpd_handle_t srv, RemoteHooks hooks) {
   };
   for (auto& x : u)
     if (httpd_register_uri_handler(srv, &x) != ESP_OK) ESP_LOGE(TAG, "could not register %s", x.uri);
+  static std::vector<std::string> s_uris;  // kept alive with the server
+  for (int i = 0; i < plugin_host_count(); i++) {
+    s_uris.push_back(std::string("/remote/") + plugin_host_id(i));
+    httpd_uri_t x = {.uri = s_uris.back().c_str(), .method = HTTP_POST, .handler = h_plugin, .user_ctx = nullptr};
+    if (httpd_register_uri_handler(srv, &x) != ESP_OK) ESP_LOGE(TAG, "could not register %s", x.uri);
+  }
   ESP_LOGI(TAG, "remote control on /remote/cmd");
 }

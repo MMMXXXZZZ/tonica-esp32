@@ -9,6 +9,29 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 0.5.3
+  espressif/elf_loader:
+    component_hash: fdd946751b18002ea8dffc1768ce835b78c5a8f36476e9cbbc59e527ff038be1
+    dependencies:
+    - name: espressif/cmake_utilities
+      registry_url: https://components.espressif.com
+      require: private
+      version: 0.*
+    - name: idf
+      require: private
+      version: '>=4.4.3'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32
+    - esp32s2
+    - esp32s3
+    - esp32s31
+    - esp32c5
+    - esp32c6
+    - esp32c61
+    - esp32p4
+    version: 2.1.0
   espressif/led_strip:
     component_hash: 027f68f2b57b0dca1d68dff6cc1139d9093825aa808c2bc3ca42bb2ce530fce9
     dependencies:
@@ -35,9 +58,10 @@ dependencies:
     version: 5.5.1
 direct_dependencies:
 - espressif/cmake_utilities
+- espressif/elf_loader
 - espressif/led_strip
 - espressif/mdns
 - idf
-manifest_hash: cd8c9d27a83a733535acf3c78271037b0569a39ccc85b025ef3209497ba80031
+manifest_hash: 4a12cf4865bf8ca3d1b36dd295f299a85d187d6b2b754c762a7d5f4c410540b4
 target: esp32s3
 version: 2.0.0

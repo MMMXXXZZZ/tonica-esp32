@@ -135,6 +135,17 @@ static bool render_fx(uint8_t& r, uint8_t& g, uint8_t& b) {
       r = g = b = v;
       return true;
     }
+    case LedFx::UnlockWait: {
+      if (t > 61000) break;  // the window lasts 60 s
+      float k = 0.15f + 0.85f * breath(t, 1600);
+      g = uint8_t(14 * k), b = uint8_t(90 * k);
+      return true;
+    }
+    case LedFx::UnlockHold: {  // off at 3 s: that's when the unlock happens
+      uint32_t left = t < 3000 ? 3000 - t : 0;
+      g = uint8_t(14 * left / 3000), b = uint8_t(110 * left / 3000);
+      return true;
+    }
     case LedFx::TtsFail: {  // N red blinks (300 ms on, 300 ms off), a pause, then again
       uint32_t n = s_fx_level.load();
       if (n == 0) n = 1;

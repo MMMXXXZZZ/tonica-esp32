@@ -42,6 +42,8 @@
 #include "listenica/player.h"
 #include "listenica/spclient.h"
 #include "listenica/version.h"
+#include "plugin_host.h"
+#include "plugin_store.h"
 #include "remote_control.h"
 
 using namespace listenica;
@@ -252,6 +254,7 @@ static std::string setup_state_json() {
   cJSON_AddStringToObject(nt, "style", (g_settings.tts_style.empty() ? notify_default_style() : g_settings.tts_style).c_str());
   cJSON_AddStringToObject(nt, "status", notify_status().c_str());
   cJSON_AddBoolToObject(nt, "can_play", g_player != nullptr);  // false mid-setup (before the restart)
+  plugin_host_state_json(j);
   char* out = cJSON_PrintUnformatted(j);
   std::string r(out);
   cJSON_free(out);
@@ -326,6 +329,7 @@ static void start_owner_signin(bool replace = false) {
       return;
     }
     temp_owner_clear();  // the previous session's temporary owner doesn't carry over
+    setup_sessions_clear();  // browsers unlocked under the previous owner start over
     event_log("owner changed with a code (%s)", before == c.username ? "same account" : "new account");
     reboot_with_reason("setup page: owner changed");
   });
@@ -346,6 +350,20 @@ static std::string setup_save(const std::string& body, bool& close, bool& reboot
     cJSON* v = cJSON_GetObjectItem(o, k);
     return cJSON_IsString(v) ? std::string(v->valuestring) : std::string();
   };
+  {  // plugin settings are checked before anything else changes: a rejected save changes nothing
+    std::string perr = plugin_host_validate(cJSON_GetObjectItem(j, "plugins"));
+    if (!perr.empty()) {
+      cJSON_Delete(j);
+      cJSON* e = cJSON_CreateObject();
+      cJSON_AddBoolToObject(e, "ok", false);
+      cJSON_AddStringToObject(e, "message", perr.c_str());
+      char* out = cJSON_PrintUnformatted(e);
+      std::string r(out);
+      cJSON_free(out);
+      cJSON_Delete(e);
+      return r;
+    }
+  }
   // "Close hotspot" with nothing left to save (the page saves as you go)
   if (cJSON_IsTrue(cJSON_GetObjectItem(j, "close_only"))) {
     cJSON_Delete(j);
@@ -436,6 +454,7 @@ static std::string setup_save(const std::string& body, bool& close, bool& reboot
   std::string tv = str(j, "tts_voice"), ts = str(j, "tts_style");
   if (!tv.empty() && tv.size() <= 64) g_settings.tts_voice = tv == notify_default_voice() ? "" : tv;
   if (ts.size() <= 300) g_settings.tts_style = ts == notify_default_style() ? "" : ts;
+  plugin_host_save(cJSON_GetObjectItem(j, "plugins"));  // validated at the top already
   settings_save_runtime(g_settings);  // only changed keys are written
   notify_configure(notify_config());   // re-renders the stored phrases if voice/style changed
   cJSON_Delete(j);
@@ -502,7 +521,6 @@ static WifiSetupHooks wifi_setup_hooks() {
     cJSON_Delete(j);
     return r;
   };
-  h.voices_json = [field](const std::string& body) { return notify_voices_json(field(body, "key")); };
   h.preview_json = [field](const std::string& body) {
     std::string st = field(body, "style");
     return notify_preview_json(field(body, "key"), field(body, "voice"), st.empty() ? notify_default_style() : st);
@@ -691,6 +709,33 @@ static void start_button() {
   rh.state = remote_state;
   button_start(std::move(a));
   remote_control_start(net_services_server(), std::move(rh));
+  wifi_setup_lan_start(net_services_server(), wifi_setup_hooks());  // the setup page at <name>.local/setup
+  {  // marketplace: install / update / uninstall (setup page, locked like it)
+    PluginStoreHooks sh;
+    sh.idle = [] { return !music_playing() && !(g_player && g_player->announcing()) && !sinfonica_following(); };
+    sh.reboot = [](const char* why) { reboot_with_reason(why); };
+    sh.authorized = setup_authorized;
+    plugin_store_routes(net_services_server(), std::move(sh));
+  }
+  {  // Gemini users from before the plugins: Spoken Notifications installs by itself (signed only), tried
+     // on at most 3 boots; "spoken.auto" = 99 once it's installed, so a later uninstall stays uninstalled
+    nvs_handle_t h;
+    if (nvs_open("soloist", NVS_READWRITE, &h) == ESP_OK) {
+      int32_t mig = 0, tries = 0;
+      nvs_get_i32(h, "spoken.mig", &mig);
+      nvs_get_i32(h, "spoken.auto", &tries);
+      if (mig == 1 && tries < 99) {
+        if (plugin_store_installed("spoken")) {
+          nvs_set_i32(h, "spoken.auto", 99);
+        } else if (tries < 3) {
+          nvs_set_i32(h, "spoken.auto", tries + 1);
+          plugin_store_auto_install("spoken");
+        }
+        nvs_commit(h);
+      }
+      nvs_close(h);
+    }
+  }
 }
 
 static std::string status_string() {
@@ -838,6 +883,24 @@ extern "C" void app_main() {
   ESP_LOGI(TAG, "tonica %s, PSRAM %u KB free", LISTENICA_BUILD_VERSION,
            (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
   settings_load(g_settings);
+  {  // once: the built-in Gemini settings become the Spoken Notifications plugin's (if it gets installed)
+    nvs_handle_t h;
+    size_t n = 0;
+    if (!g_settings.tts_key.empty() && nvs_open("soloist", NVS_READWRITE, &h) == ESP_OK) {
+      int32_t migrated = 0;  // once only: a key cleared later in the plugin must stay cleared
+      if (nvs_get_i32(h, "spoken.mig", &migrated) != ESP_OK && nvs_get_str(h, "spoken.key", nullptr, &n) == ESP_ERR_NVS_NOT_FOUND) {
+        nvs_set_str(h, "spoken.key", g_settings.tts_key.c_str());
+        nvs_set_i32(h, "spoken.prov", 0);  // Gemini
+        if (!g_settings.tts_voice.empty()) nvs_set_str(h, "spoken.voic", g_settings.tts_voice.c_str());
+        if (!g_settings.tts_style.empty()) nvs_set_str(h, "spoken.styl", g_settings.tts_style.c_str());
+        ESP_LOGI(TAG, "Gemini notification settings kept for the Spoken Notifications plugin");
+      }
+      if (migrated == 0) nvs_set_i32(h, "spoken.mig", 1);
+      nvs_commit(h);
+      nvs_close(h);
+    }
+  }
+  plugin_host_load();  // built-in and installed plugins (installed ones load from flash: main task)
   g_owner = g_settings.creds.username;
   {
     Credentials guest;
@@ -1138,6 +1201,26 @@ extern "C" void app_main() {
     s_pending_vol = v;
     s_vol_changed_ms = now_ms();
   });
+  {  // plugins: playback events, the output hold (amplifier warm-up), settings
+    PluginHostHooks ph;
+    ph.snapshot = [] {
+      ConnectPlayState s = g_connect->play_state();  // three flags: no string copies in internal RAM
+      TpSnap t;
+      t.active = s.active;
+      t.playing = s.playing;
+      t.paused = s.paused;
+      t.following = sinfonica_following();
+      t.leader_playing = t.following && sinfonica_leader_playing();
+      return t;
+    };
+    ph.playing_here = [] { return music_playing() || (sinfonica_following() && sinfonica_leader_playing()); };
+    ph.voice_changed = [] { notify_configure(notify_config()); };  // phrases follow the voice
+    ph.pause_spotify = [] {
+      if (g_connect && music_playing()) g_connect->local_command("{\"endpoint\":\"pause\"}");
+    };
+    plugin_host_start(g_player.get(), std::move(ph));
+    g_connect->set_state_listener([] { plugin_host_state_changed(); });  // connect task: queues only
+  }
   {
     NotifyHooks nh;
     nh.online = [] { return (xEventGroupGetBits(g_wifi_events) & WIFI_UP) != 0; };
