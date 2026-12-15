@@ -1,0 +1,9 @@
+# SBOM manifest (esp-idf-sbom): vendored, unmodified. NVD has no CPE for tiny-AES-c.
+name: tiny-AES-c
+description: Small portable AES (AES-192 for the zeroconf blob)
+repository: https://github.com/kokke/tiny-AES-c
+supplier: 'Person: kokke'
+license: Unlicense
+cve-keywords:
+  - tiny-AES-c
+  - tiny-aes

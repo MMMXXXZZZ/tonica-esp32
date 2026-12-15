@@ -48,13 +48,14 @@ set(CORE ${CMAKE_CURRENT_LIST_DIR}/../core)
 file(GLOB CORE_SRC ${CORE}/src/*.cpp)
 add_library(listenica_core STATIC
   ${CORE_SRC}
-  ${CORE}/third_party/stb_vorbis_impl.c
-  ${CORE}/third_party/puff.c
+  ${CORE}/third_party/stb_vorbis/stb_vorbis_impl.c
+  ${CORE}/third_party/puff/puff.c
   ${CORE}/third_party/tinyaes/aes.c
   ${CJSON_DIR}/cJSON.c
   ${CMAKE_CURRENT_LIST_DIR}/platform_host.cpp
 )
-target_include_directories(listenica_core PUBLIC ${CORE}/include ${CORE}/third_party ${CJSON_DIR})
+target_include_directories(listenica_core PUBLIC ${CORE}/include ${CORE}/third_party ${CORE}/third_party/stb_vorbis
+                           ${CORE}/third_party/puff ${CJSON_DIR})
 target_link_libraries(listenica_core PUBLIC mbedtls mbedx509 mbedcrypto)
 target_compile_definitions(listenica_core PUBLIC LISTENICA_DIAG=1)  # tests keep the level and decode-speed meters
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/listenica_version.cmake)  # from ../VERSION
@@ -87,7 +88,9 @@ if(MSVC)
   target_compile_options(listenica_host PRIVATE /utf-8)
 endif()
 
-add_executable(unit_tests unit_tests.cpp)
+# Offline unit tests: one file per area in tests/ (tests/test.h: TEST/CHECK; tests/main.cpp runs them)
+add_executable(unit_tests tests/main.cpp tests/core_tests.cpp tests/plugin_tests.cpp tests/compulink_tests.cpp
+                          tests/setup_auth_tests.cpp tests/group_tests.cpp)
 target_link_libraries(unit_tests listenica_core)
 # Tónica plugin logic without ESP-IDF includes: tested here, built into the firmware as is.
 set(TONICA_PLUGINS ${CMAKE_CURRENT_LIST_DIR}/../tonica/main/plugins)
@@ -101,3 +104,25 @@ endif()
 
 add_executable(listenica_bench bench.cpp)  # decode benchmark (host only)
 target_link_libraries(listenica_bench listenica_core)
+
+# Decoder regression replay (host/tests/vorbis_regress.cpp): 32-bit + AddressSanitizer, like the board's
+# 32-bit arithmetic. Separate build dir:
+#   cmake -S host -B host/build-asan32 -A Win32 -DLISTENICA_VORBIS_REGRESS=ON
+#   cmake --build host/build-asan32 --config Release --target vorbis_regress
+#   host/build-asan32/Release/vorbis_regress.exe host/tests/vorbis_corpus
+option(LISTENICA_VORBIS_REGRESS "build the 32-bit ASan decoder regression replay" OFF)
+if(LISTENICA_VORBIS_REGRESS)
+  add_executable(vorbis_regress tests/vorbis_regress.cpp ${CMAKE_CURRENT_LIST_DIR}/../core/third_party/stb_vorbis/stb_vorbis_impl.c)
+  target_include_directories(vorbis_regress PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../core/third_party/stb_vorbis)
+  target_compile_features(vorbis_regress PRIVATE cxx_std_17)
+  if(MSVC)
+    target_compile_options(vorbis_regress PRIVATE /fsanitize=address /Zi /utf-8)
+    target_link_options(vorbis_regress PRIVATE /INCREMENTAL:NO /DEBUG)
+    # the ASan runtime is a DLL beside cl.exe: copy it next to the program so it runs from any shell
+    get_filename_component(MSVC_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    file(GLOB ASAN_DLL "${MSVC_BIN}/clang_rt.asan_dynamic-i386.dll")
+    if(ASAN_DLL)
+      add_custom_command(TARGET vorbis_regress POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ASAN_DLL} $<TARGET_FILE_DIR:vorbis_regress>)
+    endif()
+  endif()
+endif()

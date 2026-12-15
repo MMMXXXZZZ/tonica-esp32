@@ -1,0 +1,10 @@
+# SBOM manifest (esp-idf-sbom): vendored, unmodified. NVD has no CPE for puff (zlib's contrib/puff).
+name: puff
+version: '2.3'
+description: Inflate decoder from zlib's contrib/puff
+repository: https://github.com/madler/zlib
+url: https://github.com/madler/zlib/tree/develop/contrib/puff
+supplier: 'Person: Mark Adler'
+license: Zlib
+cve-keywords:
+  - puff.c

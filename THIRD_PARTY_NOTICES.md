@@ -31,7 +31,7 @@ Listenica implements Spotify's protocols itself (clean room). It was modelled on
 | lwjson (bundled with esp_ghota) | — | Tilen Majerle | MIT | `lwjson-MIT.txt` |
 | semver.c (bundled with esp_ghota) | — | Tomás Aparicio | MIT | `semver.c-MIT.txt` |
 | Mozilla CA certificate list (as data, in ESP-IDF's certificate bundle) | 2025-02-25 | Mozilla | MPL 2.0 | source: https://curl.se/docs/caextract.html |
-| stb_vorbis (Ogg Vorbis decoder) | 1.22 | Sean Barrett and contributors | MIT or public domain (Unlicense) | `stb_vorbis-MIT-or-Unlicense.txt` |
+| stb_vorbis (Ogg Vorbis decoder; **modified**: comment-header bounds, marked "Listenica" in `core/third_party/stb_vorbis/stb_vorbis.c`) | 1.22 | Sean Barrett and contributors | MIT or public domain (Unlicense) | `stb_vorbis-MIT-or-Unlicense.txt` |
 | tiny-AES-c | — | kokke and contributors | Unlicense (public domain) | `tinyaes-Unlicense.txt` |
 | puff (inflate) | 2.3 | Mark Adler | zlib | `puff-zlib.txt` |
 | Bodoni Moda (subset, in the setup page) | — | The Bodoni Moda Project Authors | SIL Open Font License 1.1 | `Bodoni-Moda-OFL-1.1.txt` |

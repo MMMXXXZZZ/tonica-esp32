@@ -48,6 +48,14 @@ enum Msg : uint8_t {
 constexpr const char* kPort = "7979";
 constexpr uint32_t kRate = 44100;
 constexpr uint32_t kFrameBytes = 4;
+
+// A follower's own bounds on what a leader sends (any LAN host can act as a leader):
+// samples to keep from a decoded frame of `samples`, after the leader's `skip`, at most `kept`; 0 if
+// they don't fit.
+size_t frame_keep(uint32_t skip, uint32_t kept, int samples);
+// Length of a voice clip of `src_samples` at `rate` once resampled to kRate; 0 (refused) for rates
+// outside 8-96 kHz or clips over a minute.
+size_t voice_out_samples(size_t src_samples, uint32_t rate);
 }  // namespace group
 
 // What a speaker reports about itself (Ask op 1).

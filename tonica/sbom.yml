@@ -1,0 +1,6 @@
+# SBOM manifest (esp-idf-sbom): the Tónica firmware itself
+name: tonica
+description: Tónica, a Spotify Connect speaker on ESP32-S3 (Listenica family)
+repository: https://github.com/MMMXXXZZZ/tonica-esp32
+supplier: 'Organization: Listenica project'
+license: MIT

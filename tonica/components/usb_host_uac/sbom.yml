@@ -1,0 +1,8 @@
+# SBOM manifest (esp-idf-sbom): vendored from Espressif's esp-usb, MODIFIED (see MODIFIED.md).
+name: usb_host_uac
+version: '1.5.0'
+description: USB Host UAC (audio) class driver, modified by Listenica (underflow padding)
+repository: https://github.com/espressif/esp-usb
+url: https://github.com/espressif/esp-usb/tree/master/host/class/uac/usb_host_uac
+supplier: 'Organization: Espressif Systems'
+license: Apache-2.0

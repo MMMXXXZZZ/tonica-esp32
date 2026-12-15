@@ -1,0 +1,11 @@
+# SBOM manifest (esp-idf-sbom): vendored, MODIFIED (see MODIFIED.md); bundles lwjson and semver.c.
+# NVD has no CPE for esp_ghota, lwjson or semver.c.
+name: esp_ghota
+version: 335b33062b2f3a7e288586c9da34533421c690fe
+description: GitHub release lookup for OTA (with lwjson and semver.c), modified by Listenica
+repository: https://github.com/Fishwaldo/esp_ghota
+supplier: 'Person: Justin Hammond'
+license: MIT
+cve-keywords:
+  - esp_ghota
+  - lwjson

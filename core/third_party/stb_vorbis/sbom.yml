@@ -1,0 +1,14 @@
+# SBOM manifest (esp-idf-sbom): vendored, MODIFIED (comment-header bounds, marked "Listenica" in stb_vorbis.c)
+name: stb_vorbis
+version: '1.22'
+description: Ogg Vorbis decoder (stb, single file), modified by Listenica
+repository: https://github.com/nothings/stb
+url: https://github.com/nothings/stb/blob/master/stb_vorbis.c
+supplier: 'Person: Sean Barrett'
+license: MIT OR Unlicense
+# NVD files stb_vorbis CVEs under two names: declare both or half of them are missed
+cpe:
+  - cpe:2.3:a:stb_vorbis_project:stb_vorbis:{}:*:*:*:*:*:*:*
+  - cpe:2.3:a:nothings:stb_vorbis.c:{}:*:*:*:*:*:*:*
+cve-keywords:
+  - stb_vorbis

@@ -755,8 +755,10 @@ typedef struct
    uint16 coupling_steps;
    MappingChannel *chan;
    uint8  submaps;
-   uint8  submap_floor[15]; // varies
-   uint8  submap_residue[15]; // varies
+   /* Listenica (2026-12-15): mapping submaps is read as 4 bits + 1, so it can be 16 (CVE-2023-45678);
+      the arrays must hold 16 entries or the j=15 iteration writes past them. */
+   uint8  submap_floor[16]; // varies
+   uint8  submap_residue[16]; // varies
 } Mapping;
 
 typedef struct
@@ -3659,16 +3661,26 @@ static int start_decoder(vorb *f)
    //user comments
    f->comment_list_length = get32_packet(f);
    f->comment_list = NULL;
+   /* Listenica (red team 2026-12-15): the count comes from the stream. sizeof(char*) * count wrapped
+      on 32-bit (0x40000001 comments -> a 4-byte list, then one pointer written per comment past it),
+      and a failure mid-loop left the rest of the list uninitialized for vorbis_deinit to free.
+      Bound the count, zero the list, and keep comment_list_length = the entries actually set. */
+   if (f->comment_list_length < 0 || f->comment_list_length > 1024) {
+      f->comment_list_length = 0;
+      return error(f, VORBIS_invalid_setup);
+   }
    if (f->comment_list_length > 0)
    {
       f->comment_list = (char**) setup_malloc(f, sizeof(char*) * (f->comment_list_length));
-      if (f->comment_list == NULL)                  return error(f, VORBIS_outofmem);
+      if (f->comment_list == NULL)                  { f->comment_list_length = 0; return error(f, VORBIS_outofmem); }
+      memset(f->comment_list, 0, sizeof(char*) * (f->comment_list_length));
    }
 
    for(i=0; i < f->comment_list_length; ++i) {
       len = get32_packet(f);
+      if (len < 0)                                  { f->comment_list_length = i; return error(f, VORBIS_invalid_setup); }
       f->comment_list[i] = (char*)setup_malloc(f, sizeof(char) * (len+1));
-      if (f->comment_list[i] == NULL)               return error(f, VORBIS_outofmem);
+      if (f->comment_list[i] == NULL)               { f->comment_list_length = i; return error(f, VORBIS_outofmem); }
 
       for(j=0; j < len; ++j) {
          f->comment_list[i][j] = get8_packet(f);

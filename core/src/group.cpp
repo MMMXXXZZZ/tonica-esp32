@@ -82,6 +82,16 @@ static int recv_exact(mbedtls_net_context* n, uint8_t* d, size_t len, uint32_t t
   return 1;
 }
 
+size_t group::frame_keep(uint32_t skip, uint32_t kept, int samples) {
+  if (samples <= 0 || !kept || skip >= uint32_t(samples)) return 0;  // unsigned: a huge skip can't pass
+  return std::min<size_t>(kept, size_t(uint32_t(samples) - skip));
+}
+
+size_t group::voice_out_samples(size_t src_samples, uint32_t rate) {
+  if (rate < 8000 || rate > 96000 || !src_samples || src_samples > size_t(rate) * 60) return 0;
+  return size_t(uint64_t(src_samples) * kRate / rate);
+}
+
 static int recv_msg(mbedtls_net_context* n, uint8_t& type, std::vector<uint8_t>& payload, uint32_t timeout_ms) {
   uint8_t h[5];
   int r = recv_exact(n, h, 5, timeout_ms);
@@ -619,8 +629,8 @@ void GroupClient::data_loop() {
       std::vector<int16_t> src = adpcm_decode(p.data() + at, p.size() - at);
       auto vc = std::make_shared<Voice>();
       vc->id = get_u32(p.data());
-      if (rate && !src.empty()) {  // to 44.1 kHz, as the leader's player does (linear: speech)
-        size_t out_n = size_t(uint64_t(src.size()) * kRate / rate);
+      size_t out_n = voice_out_samples(src.size(), rate);  // 0: an implausible rate or length
+      if (out_n) {  // to 44.1 kHz, as the leader's player does (linear: speech)
         vc->pcm.resize(out_n);
         for (size_t i = 0; i < out_n; i++) {
           uint64_t q = uint64_t(i) * rate * 65536 / kRate;
@@ -664,8 +674,8 @@ void GroupClient::data_loop() {
         if (meta.empty() || meta.front().end != consumed) continue;  // not on a frame boundary: no output
         Meta m = meta.front();
         meta.pop_front();
-        if (samples <= int(m.skip) || !m.kept) continue;
-        size_t keep = std::min<size_t>(m.kept, size_t(samples) - m.skip);
+        size_t keep = frame_keep(m.skip, m.kept, samples);
+        if (!keep) continue;
         pcm.resize(keep * 2);
         float g = norm * 32767.0f;  // as the leader converts (Player::decode_track)
         auto cv = [](float x) -> int16_t {
